@@ -1,9 +1,11 @@
 import { act, ago, bytes, clock, confirmDialog, dialog, field, h, toast } from './ui.js';
 import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogle, importAccounts, library, loadLibrary, quota, redirectUri } from './store.js';
 import { withControls } from './controls.js';
+import { openForCutting, writeParts } from './cut.js';
+import { openCutter } from './cutter.js';
 import { createFrames } from './frames.js';
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';
-import { makePictures, prepare } from './lib/media.js';
+import { inspect, makePictures, prepare } from './lib/media.js';
 import { playable } from './lib/player.js';
 import { describeTransfer } from './lib/progress.js';
 import { createQueue } from './lib/queue.js';
@@ -159,13 +161,16 @@ async function videoPage(holder, id) {
   if (!video) throw new Error(library.problems.size ? 'This video could not be found. Some of your storage cannot be reached right now.' : 'This video is no longer in your storage.');
   document.title = `${video.title} · VidVault`;
   const about = h('div', { className: 'about' });
+  const tools = h('div');
+  let cutting = false;
+  let playing = null; // the copy that plays now
   const side = h('div', { className: 'side' });
   const note = h('p', { className: 'soft', role: 'status', hidden: true });
   const say = (text) => { note.textContent = text; note.hidden = !text; };
   const player = h('video', { autoplay: true, playsInline: true });
   const stop = new AbortController();
   let frames = null;
-  holder.append(h('div', { className: 'watch' }, h('div', {}, withControls(player, { frames: () => frames, length: video.duration, signal: stop.signal }), h('div', { className: 'about' }, note, about)), side));
+  holder.append(h('div', { className: 'watch' }, h('div', {}, withControls(player, { frames: () => frames, length: video.duration, signal: stop.signal }), tools, h('div', { className: 'about' }, note, about)), side));
   thumbUrl(library.accounts, video).then((src) => { if (src) player.poster = src; });
 
   // Try each copy until one plays, and carry on from the same moment.
@@ -182,6 +187,7 @@ async function videoPage(holder, id) {
     const account = library.accounts.find((a) => a.id === copy.accountId);
     player.onerror = () => play(rest, player.currentTime || at);
     player.onplaying = () => say('');
+    playing = { account, copy };
     frames = createFrames({ accounts: library.accounts, account, copy, video });
     try {
       const file = await playable(account, copy, video, { onError: (err) => { reason = err; } });
@@ -219,6 +225,19 @@ async function videoPage(holder, id) {
     h('div', { className: 'row end' }, h('button', { type: 'button', className: 'btn', onclick: close }, 'Cancel'), h('button', { className: 'btn main' }, 'Save details'))));
   }
 
+  function cut() {
+    if (cutting) return;
+    if (!playing || !(video.duration || Number.isFinite(player.duration))) { toast('Wait until the video has loaded.'); return; }
+    cutting = true;
+    tools.replaceChildren(openCutter({
+      player, frames: () => frames, video, accounts: library.accounts, nameOf, signal: stop.signal,
+      source: sourceOf(playing.account, playing.copy, video, stop.signal),
+      save: (parts, choices) => { startCut({ ...video, duration: video.duration || player.duration }, parts, choices); toast('Cutting. Follow it under Activity.'); },
+      close: () => { cutting = false; draw(); },
+    }));
+    draw();
+  }
+
   function addCopy() {
     const free = library.accounts.filter((a) => !video.copies.some((c) => c.accountId === a.id));
     dialog('Copy to other storage', (close) => (free.length ? h('form', {
@@ -240,6 +259,7 @@ async function videoPage(holder, id) {
       h('div', { className: 'row' },
         h('button', { className: 'btn', 'aria-pressed': String(video.favorite), onclick: act(() => patch({ favorite: !video.favorite })) }, video.favorite ? '★ Favourite' : '☆ Favourite'),
         h('button', { className: 'btn', onclick: edit }, 'Edit details'),
+        h('button', { className: 'btn', 'aria-pressed': String(cutting), onclick: cut }, 'Cut'),
         h('button', { className: 'btn', onclick: act(() => download(video)) }, 'Download'),
         h('button', {
           className: 'btn bad', onclick: () => confirmDialog('Delete this video?', `The file is also deleted from ${video.copies.map((c) => nameOf(c.accountId)).join(' and ')}. This cannot be undone.`, 'Delete video',
@@ -319,6 +339,41 @@ const startCopy = (video, to, from) => queue.add(video.title, 'copy', async ({ s
   return video;
 });
 
+const sourceOf = (account, copy, video, signal) => ({ size: video.size, read: (start, end) => driverFor(account).read(copy.file, { start, end: end - 1, signal }) });
+
+/** Makes a new video from the parts of a stored one that stay. The original only goes once the new one is stored. */
+const startCut = (video, parts, { title, choice, replace }) => queue.add(title, 'cut', async ({ signal, onStage }) => {
+  const total = parts.reduce((sum, p) => sum + p.end - p.start, 0);
+  const size = video.size * (total / video.duration);
+  let made;
+  let failure;
+  for (const copy of video.copies) {
+    const account = library.accounts.find((a) => a.id === copy.accountId);
+    if (!account) continue;
+    let file;
+    onStage('Cutting the video', 0);
+    try {
+      file = await openForCutting(sourceOf(account, copy, video, signal), { signal, ahead: true });
+      made = await writeParts(file, parts, { signal, onProgress: (p) => onStage('Cutting the video', p, { loaded: p * size, total: size, estimated: true }) });
+      break;
+    } catch (err) { if (signal.aborted) throw err; failure = err; } finally { file?.close(); }
+  }
+  if (!made) throw failure ?? new Error('The storage with this video is not connected.');
+  try {
+    const blob = await made.temp.file();
+    const known = await inspect(blob);
+    if (!known || Math.abs(known.duration - made.duration) > 2) throw new Error('The cut video did not come out right, so it was not saved. The original is unchanged.');
+    const { format, ...details } = known;
+    const pictures = await makePictures(blob, known.duration, { signal, onStage });
+    const { description, tags, favorite, pageUrl } = video;
+    const saved = await addVideo({ accounts: library.accounts, choice, blob, ...pictures, signal, onStage, details: { description, tags, favorite, pageUrl, ...details, title, ext: made.ext } });
+    if (replace) {
+      try { for (const copy of video.copies) await removeCopy(library.accounts, video, copy); } catch (err) { toast(`The cut video is saved, but the original could not be deleted: ${err.message}`); }
+    }
+    return saved;
+  } finally { await made.temp.remove(); }
+});
+
 function saveAs(href, name = '') {
   const link = h('a', { href, download: name });
   document.body.append(link);
@@ -379,8 +434,8 @@ function activityPage(holder) {
   const list = h('div');
   const clear = h('button', { className: 'btn', onclick: () => queue.clear() }, 'Clear finished');
   holder.append(h('div', { className: 'stack' }, h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Activity'), clear),
-    h('p', { className: 'soft' }, 'Uploads, copies and downloads made on this page. Keep the tab open until they finish. Videos saved by the extension are listed in its own window.'), list));
-  const DONE = { save: 'Saved', copy: 'Copied', download: 'Downloaded' };
+    h('p', { className: 'soft' }, 'Uploads, copies, cuts and downloads made on this page. Keep the tab open until they finish. Videos saved by the extension are listed in its own window.'), list));
+  const DONE = { save: 'Saved', copy: 'Copied', download: 'Downloaded', cut: 'Cut and saved' };
   const rows = new Map(); // job id -> the parts that change while it runs
   const build = (j) => {
     const active = ['queued', 'running'].includes(j.status);

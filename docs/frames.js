@@ -58,6 +58,9 @@ export function createFrames({ accounts, account, copy, video }) {
   }
 
   return {
+    /** How many small pictures there are so far, and the one at (or else nearest to) a position from 0 to 1. */
+    count: () => tiles.reduce((n) => n + 1, 0),
+    near(part) { const i = Math.min(COUNT - 1, Math.floor(part * COUNT)); return tiles[i] ?? nearest(i); },
     /** Makes and stores the sheet if there is none. ready() resolves when the player has enough to play on. */
     prepare(duration, ready) {
       if (!duration) return;

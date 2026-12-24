@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { keptParts, openForCutting, readAhead, tidy, writeParts } from '../docs/cut.js';
 import endpoints from '../docs/lib/endpoints.js';
 import { addBoard, addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
@@ -364,6 +366,32 @@ test('what a request brought in is kept when the reader stops it halfway', async
   stop.abort();
   await new Promise((r) => { setTimeout(r, 20); });
   assert.equal((await store.kept()).bytes, 400_000);
+});
+
+test('cutting keeps every frame outside the cuts exactly as it was', async () => {
+  assert.deepEqual(tidy([{ start: 5, end: 9 }, { start: -1, end: 2 }, { start: 8, end: 12 }, { start: 3, end: 3 }], 10), [{ start: 0, end: 2 }, { start: 5, end: 10 }]);
+  assert.deepEqual(keptParts([{ start: 5, end: 9 }], 10), [{ start: 0, end: 5 }, { start: 9, end: 10 }]);
+  const frames = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).toString().split('\n').filter((l) => l && l[0] !== '#').map((l) => l.split(',')[5].trim());
+  for (const name of ['clip.mp4', 'clip.webm']) {
+    const data = fs.readFileSync(path.join(samples, name));
+    let failures = 2; // a dropped connection now and then is no reason to stop
+    const file = await openForCutting({ size: data.length, read: async (start, end) => { if (start > 0 && failures-- > 0) throw new Error('dropped'); return new Uint8Array(data.subarray(start, end)); } }, { ahead: true });
+    const { before: end } = await file.keys(5.6);
+    const made = await writeParts(file, keptParts([{ start: 1, end }], 6));
+    file.close();
+    const out = path.join(samples, `cut-${name}`);
+    fs.writeFileSync(out, await read(await made.temp.file()));
+    const [was, now] = [frames(path.join(samples, name)), frames(out)];
+    const first = Math.round(end * 24);
+    const extra = now.length - 24 - (was.length - first);
+    assert.ok(extra >= 0 && extra <= 3, `${name}: ${extra} frames more than wanted`);
+    assert.deepEqual(now, [...was.slice(0, 24 + extra), ...was.slice(first)], name);
+    const sound = Number(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', out]).toString().trim().split('\n').at(-1).replace(',', ''));
+    assert.ok(Math.abs(sound - made.duration) < 0.1, `${name}: the sound ends at ${sound}, the picture at ${made.duration}`);
+  }
+  const ahead = readAhead(async (start, end) => new Uint8Array(whole.subarray(start, end)), whole.length);
+  for (const [start, end] of [[0, 1], [4194300, 4194310], [3_000_000, 13_000_000], [whole.length - 5, whole.length], [100, 200]]) assert.ok(Buffer.from(await ahead(start, end)).equals(whole.subarray(start, end)), `${start}-${end}`);
+  await assert.rejects(openForCutting({ size: 5000, read: async (start, end) => new Uint8Array(end - start) }), /cannot be cut/);
 });
 
 test('pieces that differ only in what looks like a token are never mixed up', async (t) => {

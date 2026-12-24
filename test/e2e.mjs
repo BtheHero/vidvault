@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Builder, By, until } from 'selenium-webdriver';
+import { Builder, By, Key, until } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
 
@@ -418,6 +418,64 @@ try {
       await driver.executeScript('arguments[0].muted = true; arguments[0].play()', player);
       await driver.wait(() => s3.objects.has(key), 10_000, 'none stored');
       assert.ok(Math.abs(s3.objects.get(key).data.length / was - 1) < 0.2, `${s3.objects.get(key).data.length} instead of ${was}`);
+    });
+
+    await step('cuts a section out, skips it while playing, and saves the rest', async () => {
+      const name = 'Harbour at dawn, long take';
+      const player = await open(name);
+      await driver.wait(() => driver.executeScript('return arguments[0].readyState > 1', player), 8000);
+      await driver.executeScript('arguments[0].muted = true; arguments[0].pause(); arguments[0].currentTime = 1', player);
+      await (await button('Cut')).click();
+      await (await button('Remove a section')).click();
+      const edges = () => driver.executeScript("return [...document.querySelectorAll('.cut input')].map((i) => i.value)");
+      const write = async (i, value) => { const el = (await driver.findElements(By.css('.cut input')))[i]; await driver.executeScript('arguments[0].select()', el); await el.sendKeys(value, Key.ENTER); };
+      await driver.wait(async () => (await edges()).length === 2, 5000);
+      assert.equal((await edges())[0], '0:01.0');
+      await write(1, '0:03.9');
+      await driver.wait(async () => (await edges())[1] === '0:04.0', 5000, 'the end did not move to a complete frame');
+      await text('0:03.0 removed. 0:03.0 stays');
+      // Dragging the start handle to the right removes less.
+      const strip = await (await driver.findElement(By.css('.strip'))).getRect();
+      await driver.actions().move({ origin: await driver.findElement(By.css('.handle.start')) }).press().move({ origin: 'pointer', x: Math.round(strip.width / 6), y: 0, duration: 200 }).perform();
+      assert.ok(await driver.wait(() => driver.executeScript("return !!document.querySelector('.strip .preview:not([hidden]) canvas')"), 3000));
+      await shot('cutting');
+      await driver.actions().release().perform();
+      await driver.wait(async () => /^0:0(1\.9|2\.[01])$/.test((await edges())[0]), 5000, 'the handle did not move the start');
+      await write(0, '1');
+      await driver.wait(async () => (await edges())[0] === '0:01.0', 5000);
+      const seen = await driver.executeAsyncScript(`const [v, done] = arguments; const seen = []; v.currentTime = 0.3; v.addEventListener('seeked', () => { v.play();
+        const t = setInterval(() => { seen.push(v.currentTime); if (v.currentTime > 4.3 || seen.length > 100) { clearInterval(t); v.pause(); done(seen); } }, 40); }, { once: true });`, player);
+      assert.ok(seen.at(-1) > 4.3 && !seen.some((t) => t > 1.35 && t < 3.95), `played ${seen.map((t) => t.toFixed(1))}`);
+      await (await button('Save cut video')).click();
+      await shot('cut-save');
+      await (await button('Save video')).click();
+      await driver.get(`${home}#/activity`);
+      await driver.wait(until.elementLocated(By.xpath(`//a[text()='${name} (cut)']`)), 20_000);
+      const cut = await open(`${name} (cut)`);
+      await driver.wait(() => driver.executeScript('return arguments[0].readyState > 1', cut), 8000);
+      const length = await driver.executeScript('return arguments[0].duration', cut);
+      assert.ok(Math.abs(length - 3) < 0.15, `${length} seconds`);
+      await driver.get(home);
+      assert.equal((await driver.findElements(By.css('.card'))).length, 5, 'the original is gone');
+      // Again, this time in place of the cut one.
+      await open(`${name} (cut)`);
+      await driver.wait(() => driver.executeScript("return document.querySelector('.watch video').readyState > 1"), 8000);
+      await driver.executeScript("const v = document.querySelector('.watch video'); v.pause(); v.currentTime = 0");
+      await (await button('Cut')).click();
+      await (await button('Remove a section')).click();
+      await driver.wait(async () => (await edges()).length === 2, 5000);
+      await (await button('Save cut video')).click();
+      await driver.findElement(By.xpath("//dialog//option[starts-with(text(),'Delete it')]")).click();
+      await fill({ title: 'Shorter' });
+      await (await button('Save video')).click();
+      await driver.get(`${home}#/activity`);
+      await driver.wait(until.elementLocated(By.xpath("//a[text()='Shorter']")), 20_000);
+      await driver.get(home);
+      await driver.wait(async () => { const all = await driver.executeScript("return [...document.querySelectorAll('.card h3')].map((e) => e.textContent)"); return all.length === 5 && all.includes('Shorter') && !all.includes(`${name} (cut)`); }, 8000);
+      await driver.findElement(By.xpath("//a[contains(@class,'card')][.//h3[text()='Shorter']]")).click();
+      await (await button('Delete')).click();
+      await (await button('Delete video')).click();
+      await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === 4, 8000);
     });
 
     await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {

@@ -64,6 +64,8 @@ The extension's window lists saves that stopped because you pressed **Pause**, t
 
 Move along the player's progress bar to see frames from the video. Each video has a sheet of 100 small pictures next to it (`[id].frames.jpg`), made when it is saved, or the first time it plays if it has none. On longer videos, a closer picture is read from the video itself when the pointer rests. This needs a browser with WebCodecs and a format it can decode; without that you only see the time. Keys: space or K plays and pauses, the arrows skip 5 seconds, M mutes and F fills the screen.
 
+To remove parts of a video, open it and press **Cut**. Mark the sections, play it to check, then save the result as a new video or in place of the original. What stays is copied, not converted, so it keeps its quality. For that reason a section can only end where a complete frame begins, usually every few seconds; the editor moves the end there and shows it.
+
 Videos are stored as they are, without conversion. A few unusual formats may not play in every browser, but can still be downloaded.
 
 Save only what you have the right to keep. Many sites restrict downloading in their terms.
@@ -89,7 +91,7 @@ Player ◄── service worker ◄── page: fetches and decrypts the part be
 ```
 
 - `docs/` is the site. `docs/lib/storage/` has one file per service, and `index.js` there describes how to add one.
-- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes.
+- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes. `docs/cutter.js` is the cutting editor and `docs/cut.js` writes the shorter file.
 - `extension/detect.js` decides what counts as a video, `download.js` fetches it, `dash.js` handles DASH streams.
 - `extension/shared/` is a copy of `docs/lib` and `docs/vendor`. Run `npm run sync` after changing those.
 - `docs/vendor/` holds [megajs](https://github.com/qgustavor/mega) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0) and [aws4fetch](https://github.com/mhart/aws4fetch) (MIT), unmodified. `npm run vendor` refreshes them from `node_modules`.

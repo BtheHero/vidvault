@@ -111,6 +111,21 @@ main.narrow { max-width: 900px; margin: 0 auto; padding-top: 1.5rem; }
 .preview canvas { display: block; transition: opacity .15s; }
 .preview .late canvas { opacity: .45; }
 .preview span { padding: .05rem .45rem; border-radius: 6px; background: rgb(0 0 0 / .8); font-size: .87rem; font-weight: 600; }
+.cutter { display: grid; gap: .9rem; margin-top: 1.25rem; padding: 1.1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.strip { position: relative; height: 64px; margin: 0 8px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
+.film { position: absolute; inset: 0; overflow: hidden; border-radius: 6px; background: var(--sunk); }
+.film canvas { width: 100%; height: 100%; display: block; }
+.mark { position: absolute; inset: 0 auto 0 0; min-width: 2px; background: repeating-linear-gradient(135deg, rgb(20 10 8 / .82) 0 7px, rgb(90 25 15 / .82) 7px 14px); }
+.handle { position: absolute; top: -4px; bottom: -4px; width: 16px; padding: 0; border: 0; border-radius: 5px; background: var(--accent); cursor: ew-resize; touch-action: none; }
+.handle::after { content: ''; position: absolute; inset: 35% 7px; border-radius: 1px; background: var(--on-accent); }
+.handle.start { right: 100%; border-radius: 5px 0 0 5px; }
+.handle.end { left: 100%; border-radius: 0 5px 5px 0; }
+.needle { position: absolute; top: -7px; bottom: -7px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--ink); box-shadow: 0 0 0 1px var(--panel); pointer-events: none; }
+.strip .preview { bottom: calc(100% + 10px); z-index: 2; color: #fff; }
+.cuts { display: grid; }
+.cut { display: flex; flex-wrap: wrap; gap: .6rem 1.5rem; padding: .7rem 0; border-top: 1px solid var(--line); }
+.edge { display: flex; align-items: center; gap: .35rem; }
+.edge input { width: 6.4rem; min-height: 30px; padding: .2rem .5rem; text-align: center; }
 .buttons { display: flex; align-items: center; gap: .3rem; font-size: .9rem; }
 .buttons button { display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 8px; background: none; }
 .buttons button:hover, .buttons select:hover { background: rgb(255 255 255 / .18); }
