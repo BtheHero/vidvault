@@ -41,8 +41,24 @@ async function catchUp(storage, sid, sn) {
   }
 }
 
+const FRESH = 10 * 60_000; // how long a download address is reused; MEGA keeps them working for longer
+
 export function createMega(config) {
   let session = null;
+  const addresses = new Map(); // file id -> { until, answer }
+
+  /** The same file, but it asks MEGA only once where its data is. Reading a video takes many small reads. */
+  const quick = (file) => Object.create(file, { api: { value: {
+    fetch: (...args) => file.api.fetch(...args),
+    request(query, done) {
+      let known = addresses.get(file.nodeId);
+      if (!known || known.until < Date.now()) {
+        known = { until: Date.now() + FRESH, answer: new Promise((resolve, reject) => { file.api.request(query, (err, answer) => (err ? reject(err) : resolve(answer))); }) };
+        addresses.set(file.nodeId, known);
+      }
+      known.answer.then((answer) => done(null, answer), done);
+    },
+  } } });
 
   function connect(fresh = false) {
     if (fresh) session = null;
@@ -130,7 +146,7 @@ export function createMega(config) {
       if (replace) await (await find(replace)).delete(true).catch(() => {});
       return id;
     },
-    async read(id, { start = 0, end, signal } = {}) {
+    async read(id, { start = 0, end, signal, again = true } = {}) {
       const file = await find(id);
       const last = end ?? file.size - 1;
       const wanted = last - start + 1;
@@ -138,8 +154,8 @@ export function createMega(config) {
       const out = new Uint8Array(wanted);
       let at = 0;
       // megajs treats end=0 as "to the end of the file", so ask for a little more and trim.
-      const stream = file.download({ start, end: Math.max(last, 1), maxConnections: 1 });
-      await new Promise((resolve, reject) => {
+      const stream = quick(file).download({ start, end: Math.max(last, 1), maxConnections: 1 });
+      const done = new Promise((resolve, reject) => {
         signal?.addEventListener('abort', () => { stream.destroy(); reject(signal.reason); }, { once: true });
         stream.on('data', (chunk) => {
           const part = chunk.subarray(0, wanted - at);
@@ -149,6 +165,11 @@ export function createMega(config) {
         stream.on('error', reject);
         stream.on('end', () => (at === wanted ? resolve() : reject(new Error('MEGA ended the download early.'))));
       });
+      try { await done; } catch (err) {
+        addresses.delete(id);
+        if (!again || signal?.aborted || err.timeLimit) throw err; // timeLimit: MEGA's traffic limit is reached
+        return this.read(id, { start, end, signal, again: false });
+      }
       return out;
     },
     async remove(id) {

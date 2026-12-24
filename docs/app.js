@@ -3,7 +3,7 @@ import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogl
 import { withControls } from './controls.js';
 import { createFrames } from './frames.js';
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';
-import { makeThumbnail, prepare } from './lib/media.js';
+import { makePictures, prepare } from './lib/media.js';
 import { playable } from './lib/player.js';
 import { describeTransfer } from './lib/progress.js';
 import { createQueue } from './lib/queue.js';
@@ -182,7 +182,7 @@ async function videoPage(holder, id) {
     const account = library.accounts.find((a) => a.id === copy.accountId);
     player.onerror = () => play(rest, player.currentTime || at);
     player.onplaying = () => say('');
-    frames = createFrames(account, copy, video);
+    frames = createFrames({ accounts: library.accounts, account, copy, video });
     try {
       const file = await playable(account, copy, video, { onError: (err) => { reason = err; } });
       if (file) { release = file.close; player.src = file.src; } else {
@@ -290,9 +290,9 @@ addEventListener('beforeunload', (e) => { if (queue.active()) e.preventDefault()
 
 const startUpload = (file, choice) => queue.add(file.name.replace(/\.[^.]+$/, ''), 'save', async ({ signal, onStage }) => {
   onStage('Reading the file');
-  const { blob, ext, details, thumbnail, cleanup } = await prepare(file, { name: file.name, signal, onStage });
+  const { blob, ext, details, thumbnail, board, cleanup } = await prepare(file, { name: file.name, signal, onStage });
   try {
-    return await addVideo({ accounts: library.accounts, choice, blob, thumbnail, signal, onStage, details: { ...details, ext, title: file.name.replace(/\.[^.]+$/, '') } });
+    return await addVideo({ accounts: library.accounts, choice, blob, thumbnail, board, signal, onStage, details: { ...details, ext, title: file.name.replace(/\.[^.]+$/, '') } });
   } finally { await cleanup(); }
 });
 
@@ -312,7 +312,7 @@ const startCopy = (video, to, from) => queue.add(video.title, 'copy', async ({ s
   const temp = await fetchVideo(video, { signal, onStage });
   try {
     const blob = await temp.file();
-    await copyVideo({ accounts: library.accounts, video, to, blob, thumbnail: await makeThumbnail(blob).catch(() => null), signal, onStage });
+    await copyVideo({ accounts: library.accounts, video, to, blob, ...(await makePictures(blob, video.duration, { signal, onStage })), signal, onStage });
   } finally { await temp.remove(); }
   const old = video.copies.find((c) => c.accountId === from);
   if (old) await removeCopy(library.accounts, video, old);

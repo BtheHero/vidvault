@@ -5,12 +5,14 @@ import { exclusive, randomId } from './util.js';
  * There is no central database. Each storage account describes itself:
  *   Some title [Ab3dE6gH9k].mp4     a video; the code in brackets is its id
  *   [Ab3dE6gH9k].jpg                its thumbnail
+ *   [Ab3dE6gH9k].frames.jpg         a sheet of small pictures for the player's progress bar
  *   vidvault-index.json             titles, tags and so on, by id
  * The file list is the truth about what exists. If the index is lost or two devices overwrite each
  * other's changes, videos still show up, with the title taken from the file name.
  */
 const INDEX = 'vidvault-index.json';
 const NAME = /^(.*?) ?\[([A-Za-z0-9]{10})\]\.([a-z0-9]{2,4})$/;
+const BOARD = /^\[([A-Za-z0-9]{10})\]\.frames\.jpg$/;
 const MIME = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska' };
 
 /** A name that is safe on every service and still recognisable when browsing the cloud drive. */
@@ -30,23 +32,26 @@ async function readIndex(driver, files) {
   return entries;
 }
 
-/** Everything in one account: [{ id, title, ..., file, thumb }] */
+/** Everything in one account: [{ id, title, ..., file, thumb, board }] */
 export async function readAccount(account) {
   const driver = driverFor(account);
   const files = await driver.list();
   const entries = await readIndex(driver, files);
   const thumbs = new Map();
+  const boards = new Map();
   const videos = [];
   for (const file of files) {
     const match = NAME.exec(file.name);
     if (match?.[3] === 'jpg') thumbs.set(match[2], file.id);
+    const sheet = BOARD.exec(file.name);
+    if (sheet) boards.set(sheet[1], file.id);
   }
   for (const file of files) {
     const [, title, id, ext] = NAME.exec(file.name) ?? [];
     if (!id || ext === 'jpg') continue;
     videos.push({
       title: title || 'Untitled video', description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, createdAt: 0, updatedAt: 0,
-      ...entries[id], id, size: file.size, ext, mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null,
+      ...entries[id], id, size: file.size, ext, mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null, board: boards.get(id) ?? null,
     });
   }
   return videos;
@@ -56,9 +61,9 @@ export async function readAccount(account) {
 export function mergeAccounts(perAccount) {
   const byId = new Map();
   for (const { account, videos } of perAccount) {
-    for (const { file, thumb, ...video } of videos) {
+    for (const { file, thumb, board, ...video } of videos) {
       const known = byId.get(video.id);
-      const copies = [...(known?.copies ?? []), { accountId: account.id, file, thumb }];
+      const copies = [...(known?.copies ?? []), { accountId: account.id, file, thumb, board }];
       byId.set(video.id, { ...(known && known.updatedAt >= video.updatedAt ? known : video), copies });
     }
   }
@@ -87,18 +92,33 @@ export async function saveDetails(accounts, video) {
   await Promise.all(holders.map((a) => updateIndex(a, (videos) => { videos[video.id] = entryOf(video); })));
 }
 
-async function storeIn(account, video, blob, thumbnail, { signal, onProgress }) {
+async function storeIn(account, video, blob, { thumbnail, board: sheet }, { signal, onProgress }) {
   const driver = driverFor(account);
   const file = await driver.put(fileName(video.title, video.id, video.ext), blob, { mime: MIME[video.ext] ?? 'video/mp4', signal, onProgress });
   // The video is safe from here on; the rest only makes it look nicer.
   let thumb = null;
   if (thumbnail) thumb = await driver.put(`[${video.id}].jpg`, thumbnail, { mime: 'image/jpeg' }).catch(() => null);
+  let board = null;
+  if (sheet) board = await driver.put(`[${video.id}].frames.jpg`, sheet, { mime: 'image/jpeg' }).catch(() => null);
   await updateIndex(account, (videos) => { videos[video.id] = entryOf(video); }).catch(() => {});
-  return { accountId: account.id, file, thumb };
+  return { accountId: account.id, file, thumb, board };
+}
+
+/** Stores the sheet of pictures for a video that has none, and returns its id. */
+export function addBoard(account, video, sheet) {
+  return exclusive(`board:${account.id}:${video.id}`, async () => {
+    const driver = driverFor(account);
+    const files = await driver.list();
+    const name = `[${video.id}].frames.jpg`;
+    const there = files.find((f) => f.name === name); // another tab may have been first
+    if (there) return there.id;
+    if (!files.some((f) => NAME.exec(f.name)?.[2] === video.id)) return null; // the video was deleted meanwhile
+    return driver.put(name, sheet, { mime: 'image/jpeg' });
+  });
 }
 
 /** Uploads a new video to the chosen account, or to the one with most room, moving on if an upload fails. */
-export async function addVideo({ accounts, choice, blob, thumbnail, details, signal, onStage = () => {} }) {
+export async function addVideo({ accounts, choice, blob, thumbnail, board, details, signal, onStage = () => {} }) {
   const now = Date.now();
   const video = { description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, ...details, id: randomId(), size: blob.size, createdAt: now, updatedAt: now };
   const usage = async (account) => (await driverFor(account).list()).reduce((sum, f) => sum + f.size, 0);
@@ -108,7 +128,7 @@ export async function addVideo({ accounts, choice, blob, thumbnail, details, sig
     const stage = `Uploading to ${account.name}`;
     onStage(stage, 0);
     try {
-      return { ...video, copies: [await storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) })] };
+      return { ...video, copies: [await storeIn(account, video, blob, { thumbnail, board }, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) })] };
     } catch (err) {
       if (signal?.aborted) throw err;
       failure = new Error(`${account.name}: ${err.message}`);
@@ -117,16 +137,16 @@ export async function addVideo({ accounts, choice, blob, thumbnail, details, sig
   throw failure;
 }
 
-export async function copyVideo({ accounts, video, to, blob, thumbnail, signal, onStage = () => {} }) {
+export async function copyVideo({ accounts, video, to, blob, thumbnail, board, signal, onStage = () => {} }) {
   const account = accounts.find((a) => a.id === to);
   const stage = `Uploading to ${account.name}`;
-  return storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) });
+  return storeIn(account, video, blob, { thumbnail, board }, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) });
 }
 
 export async function removeCopy(accounts, video, copy) {
   const account = accounts.find((a) => a.id === copy.accountId);
   const driver = driverFor(account);
   await driver.remove(copy.file);
-  if (copy.thumb) await driver.remove(copy.thumb).catch(() => {});
+  for (const extra of [copy.thumb, copy.board]) if (extra) await driver.remove(extra).catch(() => {});
   await updateIndex(account, (videos) => { delete videos[video.id]; }).catch(() => {});
 }

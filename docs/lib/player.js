@@ -35,12 +35,13 @@ export function pieceReader(driver, id, size) {
 export async function ready() {
   if (!navigator.serviceWorker) return false;
   await navigator.serviceWorker.register('sw.js');
-  await navigator.serviceWorker.ready;
+  const { active } = await navigator.serviceWorker.ready;
   if (navigator.serviceWorker.controller) return true;
   // A forced reload leaves the page without its worker until it is claimed.
   return new Promise((resolve) => {
     navigator.serviceWorker.addEventListener('controllerchange', () => resolve(true), { once: true });
-    setTimeout(() => resolve(Boolean(navigator.serviceWorker.controller)), 3000);
+    setTimeout(() => resolve(Boolean(navigator.serviceWorker.controller)), 5000);
+    active.postMessage('claim');
   });
 }
 

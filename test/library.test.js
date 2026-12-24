@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import endpoints from '../docs/lib/endpoints.js';
-import { addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
+import { addBoard, addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
 import { pieceReader } from '../docs/lib/player.js';
 import { createMeter, describeTransfer } from '../docs/lib/progress.js';
@@ -77,6 +77,37 @@ for (const index of [0, 1, 2]) {
     await driver.remove(read.file); // already gone is fine
   });
 }
+
+test('the sheet of small pictures goes wherever the video goes', async () => {
+  const board = new Blob(['sheet']);
+  for (const account of accounts) {
+    const driver = driverFor(account);
+    const video = await addVideo({ accounts, choice: account.id, blob, thumbnail, board, details });
+    const [read] = await readAccount(account);
+    assert.equal(Buffer.from(await driver.read(read.board)).toString(), 'sheet');
+    assert.equal(await addBoard(account, video, board), read.board, 'a second one was stored');
+    await removeCopy(accounts, video, { ...video.copies[0], board: read.board });
+    assert.deepEqual((await driver.list()).filter((f) => f.name.includes(video.id)), []);
+    assert.equal(await addBoard(account, video, board), null, 'stored for a deleted video');
+  }
+});
+
+test('MEGA: many reads need one address, and an address that stopped working is replaced', async () => {
+  const { net } = clouds.mega;
+  const driver = driverFor(accounts[2]);
+  const id = await driver.put('reads.bin', blob);
+  const before = net.addresses;
+  const part = async (start) => assert.ok(Buffer.from(await driver.read(id, { start, end: start + 999 })).equals(whole.subarray(start, start + 1000)));
+  await Promise.all([part(0), part(5000), part(70_001)]);
+  await part(900_000);
+  assert.equal(net.addresses - before, 1);
+  net.refuse = 1;
+  await part(123);
+  assert.equal(net.addresses - before, 2);
+  net.refuse = 2;
+  await assert.rejects(part(456), /403/);
+  await driver.remove(id);
+});
 
 test('one video in two accounts is shown once, with the newest details', async () => {
   const video = await addVideo({ accounts, choice: 'g', blob, details: { ...details, title: 'Copied' } });
@@ -335,7 +366,8 @@ test('what a request brought in is kept when the reader stops it halfway', async
   assert.equal((await store.kept()).bytes, 400_000);
 });
 
-test('pieces that differ only in what looks like a token are never mixed up', async () => {
+test('pieces that differ only in what looks like a token are never mixed up', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   assert.equal(stableUrl('https://a.b/x/v.mp4?token=abc&id=5&e=1766600000'), stableUrl('https://c.d/x/v.mp4?id=5&token=xyz'));
   assert.notEqual(stableUrl('https://a.b/seg?n=1'), stableUrl('https://a.b/seg?n=2'));
   const list = fs.readFileSync(path.join(samples, 'stream.m3u8'), 'utf8');

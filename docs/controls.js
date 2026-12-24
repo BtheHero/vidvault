@@ -88,21 +88,18 @@ export function withControls(video, { frames, length, signal }) {
     const { left, width } = seek.getBoundingClientRect();
     return clamp((event.clientX - left) / width, 1) * total();
   };
-  let shown = null; // the moment whose picture is wanted
+  let shown = null; // the spot whose picture is wanted
   function peek(at) {
     if (!total()) return;
     moment.textContent = time(at);
     preview.hidden = false;
-    // Nearby positions share a picture, so moving along the bar asks for at most 150 of them.
-    const step = Math.max(1, total() / 150);
-    const wanted = Math.floor(at / step) * step;
-    if (wanted !== shown) {
-      shown = wanted;
+    const spot = Math.floor(at / Math.max(1, total() / 300)); // nearby positions share a picture
+    if (spot !== shown) {
+      shown = spot;
       picture.classList.add('late');
-      frames()?.get(wanted, step, (canvas, of) => {
-        if (of !== shown) return;
+      frames()?.get(at, total(), (canvas, rough) => {
         picture.replaceChildren(...(canvas ? [canvas] : []));
-        picture.classList.remove('late');
+        picture.classList.toggle('late', rough);
         place(at);
       });
     }
@@ -113,9 +110,13 @@ export function withControls(video, { frames, length, signal }) {
     const half = preview.offsetWidth / 2;
     preview.style.left = `${seek.offsetLeft + Math.max(half, Math.min(room - half, (at / total()) * room))}px`;
   }
-  const hide = () => { if (dragging === null) { preview.hidden = true; shown = null; } };
+  const hide = () => { if (dragging === null) { preview.hidden = true; shown = null; frames()?.forget(); } };
+  // Playing comes first: while the player waits for data, no pictures are made.
+  const ready = async () => { while (!video.paused && video.readyState < 3 && !signal.aborted) await new Promise((resolve) => setTimeout(resolve, 200)); };
+  const prepare = () => frames()?.prepare(total(), ready);
+  video.addEventListener('playing', prepare);
 
-  seek.addEventListener('pointerenter', () => frames()?.warm());
+  seek.addEventListener('pointerenter', prepare);
   seek.addEventListener('pointermove', (e) => { const at = pointAt(e); if (dragging !== null) { dragging = at; draw(); } peek(at); });
   seek.addEventListener('pointerleave', hide);
   seek.addEventListener('pointerdown', (e) => {

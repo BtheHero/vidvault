@@ -96,7 +96,13 @@ export async function fakeMega() {
     if (String(args[0]).includes('temp_')) { writing.add(stream); stream.on('close', () => writing.delete(stream)); }
     return stream;
   };
-  server.on('request', (req, res) => {
+  const net = { delay: 0, addresses: 0, refuse: 0 }; // refuse: how many downloads to turn down, as for an old address
+  server.on('request', async (req, res) => {
+    if (net.delay) await new Promise((resolve) => { setTimeout(resolve, net.delay); });
+    if (req.url.startsWith('/download')) {
+      if (net.refuse > 0) { net.refuse--; res.writeHead(403, { 'Access-Control-Allow-Origin': '*' }); return res.end(); }
+      return handle(req, res);
+    }
     if (req.url.startsWith('/upload')) {
       const answer = res.end.bind(res);
       res.end = (...rest) => { Promise.all([...writing].map((stream) => new Promise((resolve) => { stream.on('close', resolve); }))).then(() => answer(...rest)); return res; };
@@ -113,6 +119,7 @@ export async function fakeMega() {
     res.end = (data, ...rest) => {
       let list;
       try { list = JSON.parse(data); } catch { /* not the answer to a request */ }
+      if (typeof list?.[0]?.g === 'string') net.addresses++;
       if (!list?.[0]?.f || !list[0].ok) return end(data, ...rest);
       latest = list[0].f.filter((f) => f.t < 2);
       list[0].f = list[0].f.filter((f) => f.t >= 2);
@@ -122,7 +129,7 @@ export async function fakeMega() {
     };
     return handle(req, res);
   });
-  return { ...(await listen(server)), state: server.state };
+  return { ...(await listen(server)), state: server.state, net };
 }
 
 const strict = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);

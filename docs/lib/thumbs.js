@@ -4,14 +4,14 @@ const memory = new Map(); // key -> promise of an object URL
 let waiting = [];
 let active = 0;
 
-async function load(account, copy, key) {
+async function load(account, file, key) {
   const cache = await globalThis.caches?.open('vidvault-thumbs').catch(() => null);
   let res = await cache?.match(key);
   if (!res) {
     await new Promise((resolve) => { if (active < 5) resolve(); else waiting.push(resolve); });
     active++;
     try {
-      res = new Response(await driverFor(account).read(copy.thumb), { headers: { 'Content-Type': 'image/jpeg' } });
+      res = new Response(await driverFor(account).read(file), { headers: { 'Content-Type': 'image/jpeg' } });
       await cache?.put(key, res.clone()).catch(() => {});
     } finally {
       active--;
@@ -21,17 +21,20 @@ async function load(account, copy, key) {
   return URL.createObjectURL(await res.blob());
 }
 
-/** Address of a video's thumbnail, or null when it has none. */
-export async function thumbUrl(accounts, video) {
+async function urlOf(kind, accounts, video) {
   for (const copy of video.copies) {
     const account = accounts.find((a) => a.id === copy.accountId);
-    if (!account || !copy.thumb) continue;
-    const key = `thumb/${account.id}/${encodeURIComponent(copy.thumb)}`;
-    if (!memory.has(key)) memory.set(key, load(account, copy, key));
+    if (!account || !copy[kind]) continue;
+    const key = `${kind}/${account.id}/${encodeURIComponent(copy[kind])}`;
+    if (!memory.has(key)) memory.set(key, load(account, copy[kind], key));
     try { return await memory.get(key); } catch { memory.delete(key); }
   }
   return null;
 }
+/** Address of a video's thumbnail, or null when it has none. */
+export const thumbUrl = (accounts, video) => urlOf('thumb', accounts, video);
+/** The same for its sheet of pictures. */
+export const boardUrl = (accounts, video) => urlOf('board', accounts, video);
 
 let watcher;
 /** Loads an image's thumbnail once it is about to be seen. */

@@ -62,7 +62,7 @@ The extension's window lists saves that stopped because you pressed **Pause**, t
 - Videos protected with DRM: Netflix, Disney+, Prime Video and similar. VidVault does not try to get around it.
 - Live streams that have not ended.
 
-Move along the player's progress bar to see frames from the video. They are read from your storage when you ask for them, about 0.2 to 0.5 MB each, and need a browser with WebCodecs and a format it can decode; without that you only see the time. Keys: space or K plays and pauses, the arrows skip 5 seconds, M mutes and F fills the screen.
+Move along the player's progress bar to see frames from the video. Each video has a sheet of 100 small pictures next to it (`[id].frames.jpg`), made when it is saved, or the first time it plays if it has none. On longer videos, a closer picture is read from the video itself when the pointer rests. This needs a browser with WebCodecs and a format it can decode; without that you only see the time. Keys: space or K plays and pauses, the arrows skip 5 seconds, M mutes and F fills the screen.
 
 Videos are stored as they are, without conversion. A few unusual formats may not play in every browser, but can still be downloaded.
 
@@ -89,7 +89,7 @@ Player ◄── service worker ◄── page: fetches and decrypts the part be
 ```
 
 - `docs/` is the site. `docs/lib/storage/` has one file per service, and `index.js` there describes how to add one.
-- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` fetches the pictures for its progress bar.
+- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes.
 - `extension/detect.js` decides what counts as a video, `download.js` fetches it, `dash.js` handles DASH streams.
 - `extension/shared/` is a copy of `docs/lib` and `docs/vendor`. Run `npm run sync` after changing those.
 - `docs/vendor/` holds [megajs](https://github.com/qgustavor/mega) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0) and [aws4fetch](https://github.com/mhart/aws4fetch) (MIT), unmodified. `npm run vendor` refreshes them from `node_modules`.

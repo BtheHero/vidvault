@@ -168,7 +168,7 @@ async function work(record, tools) {
     ready = await prepare(file.blob, { name: file.name, type: file.type, ...tools });
     const { accounts, choice } = await settings();
     video = await addVideo({
-      accounts, choice: record.choice ?? choice, blob: ready.blob, thumbnail: ready.thumbnail, signal: tools.signal, onStage: tools.onStage,
+      accounts, choice: record.choice ?? choice, blob: ready.blob, thumbnail: ready.thumbnail, board: ready.board, signal: tools.signal, onStage: tools.onStage,
       details: { ...ready.details, ext: ready.ext, title: record.title, pageUrl: record.pageUrl },
     });
   } catch (err) {

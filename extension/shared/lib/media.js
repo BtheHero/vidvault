@@ -1,3 +1,4 @@
+import { frameReader, makeBoard } from './frames.js';
 import { createTemp } from './temp.js';
 
 // Large, and only needed when something is being added.
@@ -66,7 +67,7 @@ export async function inspect(blob) {
 }
 
 /**
- * Gets a downloaded or chosen file ready for storing: { blob, ext, details, thumbnail, cleanup }.
+ * Gets a downloaded or chosen file ready for storing: { blob, ext, details, thumbnail, board, cleanup }.
  * MP4 and WebM stay untouched; other containers are repackaged so browsers can play them.
  */
 export async function prepare(blob, { name = '', type = blob.type, signal, onStage = () => {} } = {}) {
@@ -84,7 +85,25 @@ export async function prepare(blob, { name = '', type = blob.type, signal, onSta
     if (made) result = { blob: await made.temp.file(), ext: made.ext, cleanup: () => made.temp.remove() };
   }
   const { format, ...details } = known ?? { duration: null, width: null, height: null };
-  return { ...result, details, thumbnail: await makeThumbnail(result.blob).catch(() => null) };
+  try {
+    return { ...result, details, ...(await makePictures(result.blob, details.duration, { signal, onStage })) };
+  } catch (err) { await result.cleanup(); throw err; }
+}
+
+/** The thumbnail, and the sheet of pictures for the player's progress bar. Either can be null; a video is saved without. */
+export async function makePictures(blob, duration, { signal, onStage = () => {} } = {}) {
+  const thumbnail = await makeThumbnail(blob).catch(() => null);
+  let board = null;
+  if (duration) {
+    const stage = 'Making preview pictures';
+    onStage(stage, 0);
+    const limit = AbortSignal.timeout(90_000);
+    const frames = frameReader(blob);
+    board = await makeBoard(frames, duration, { signal: signal ? AbortSignal.any([signal, limit]) : limit, onProgress: (p) => onStage(stage, p) }).catch(() => null);
+    frames.close();
+  }
+  signal?.throwIfAborted();
+  return { thumbnail, board };
 }
 
 /** A frame from near the start, as a small JPEG. */

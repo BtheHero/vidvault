@@ -147,6 +147,7 @@ async function saved({ title, ext = 'mp4', page }) {
     const file = [...s3.objects].find(([key]) => key.includes(`[${job.videoId}].${ext}`));
     assert.ok(file?.[1].data.length > 100_000, 'the file is missing or small');
     assert.ok(s3.objects.get(`vidvault/[${job.videoId}].jpg`)?.data.length > 1000, 'no thumbnail');
+    assert.ok(s3.objects.get(`vidvault/[${job.videoId}].frames.jpg`)?.data.length > 10_000, 'no preview pictures');
     return entry;
   }
 }
@@ -397,6 +398,27 @@ try {
         await driver.wait(() => driver.executeScript("const t = document.querySelector('.player video').currentTime; return t > 1.2 && t < 3"), 5000, 'the click did not move the video');
       });
     }
+
+    await step('streams after a forced reload too', async () => {
+      await open('Workshop, joining two boards without screws');
+      await driver.navigate().refresh();
+      const src = await driver.wait(() => driver.executeScript("return document.querySelector('.watch video')?.currentSrc"), 8000, 'not loaded');
+      assert.match(src, /\/play\//, 'fetched the whole video first');
+    });
+
+    await step('a video without preview pictures gets them while it plays', async () => {
+      const film = [...s3.objects.keys()].find((k) => k.includes('Harbour at dawn'));
+      const key = `vidvault/${/\[\w{10}\]/.exec(film)[0]}.frames.jpg`;
+      const was = s3.objects.get(key).data.length;
+      s3.objects.delete(key);
+      await driver.get(home);
+      await driver.executeAsyncScript("caches.delete('vidvault-thumbs').then(arguments[0])"); // the site also remembers pictures
+      await driver.navigate().refresh();
+      const player = await open('Harbour at dawn, long take');
+      await driver.executeScript('arguments[0].muted = true; arguments[0].play()', player);
+      await driver.wait(() => s3.objects.has(key), 10_000, 'none stored');
+      assert.ok(Math.abs(s3.objects.get(key).data.length / was - 1) < 0.2, `${s3.objects.get(key).data.length} instead of ${was}`);
+    });
 
     await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {
       await open('Street concert');

@@ -8,6 +8,8 @@ const PREFIX = new URL('play/', self.registration.scope).href;
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+// After a forced reload (Ctrl+F5) the page is without its worker, and asks for it.
+self.addEventListener('message', (event) => { if (event.data === 'claim') event.waitUntil(self.clients.claim()); });
 self.addEventListener('fetch', (event) => {
   if (event.request.url.startsWith(PREFIX)) event.respondWith(answer(event));
 });
