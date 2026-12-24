@@ -98,4 +98,4 @@ npm run test:e2e
 
 They need `ffmpeg` to make sample videos. The last one drives a real Firefox and needs `geckodriver`. Cloud services are replaced by local stand-ins.
 
-The first version of VidVault, with its own server and yt-dlp, is in the history at commit `cf04205`.
+The first version of VidVault, with its own server and yt-dlp, is in the history at commit `66a7842`.
