@@ -1,5 +1,6 @@
 import { Storage } from '../../vendor/megajs.js';
 import endpoints from '../endpoints.js';
+import { sleep } from '../util.js';
 
 const FOLDER = 'VidVault';
 const options = () => ({ keepalive: false, gateway: endpoints.mega });
@@ -54,7 +55,18 @@ export function createMega(config) {
     async put(name, blob, { onProgress = () => {}, signal, replace } = {}) {
       const storage = await connect();
       const folder = folderOf(storage) ?? (await storage.mkdir(FOLDER));
-      const upload = folder.upload({ name, size: blob.size });
+      // megajs breaks, and never finishes, if MEGA confirms the last piece before it has worked out the file's key.
+      // So that confirmation is held back until the key is there.
+      const api = {
+        request: (...args) => folder.api.request(...args),
+        async fetch(url, init) {
+          const res = await folder.api.fetch(url, init);
+          const answer = await res.arrayBuffer();
+          while (answer.byteLength && res.ok && !upload.key && !upload.destroyed) await sleep(5);
+          return { status: res.status, arrayBuffer: async () => answer };
+        },
+      };
+      const upload = Object.create(folder, { api: { value: api } }).upload({ name, size: blob.size, target: folder });
       upload.complete.catch(() => {}); // reported through the race below
       upload.on('progress', (p) => onProgress(p.bytesUploaded / blob.size));
       const failed = new Promise((_, reject) => {

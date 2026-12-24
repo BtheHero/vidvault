@@ -39,14 +39,23 @@ fs.copyFileSync(path.join(samples, 'clip.mp4'), path.join(samples, 'whole.mp4'))
 fs.writeFileSync(path.join(samples, 'files.mpd'), `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT6S"><Period><AdaptationSet mimeType="video/mp4">
   <Representation id="v" bandwidth="2000000" width="640" height="360" codecs="avc1.64001e,mp4a.40.2"><BaseURL>whole.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>`);
 // "members.webm" needs both the login cookie and the right Referer, like many real sites.
+let visit = 0;
+const asked = []; // where each request for the slow file began
 const web = await listen((req, res) => {
-  const { pathname } = new URL(req.url, 'http://x');
+  const { pathname, searchParams } = new URL(req.url, 'http://x');
   if (pages[pathname]) { res.setHeader('Content-Type', 'text/html'); if (pathname === '/file') res.setHeader('Set-Cookie', 'member=yes; HttpOnly; Path=/'); return res.end(pages[pathname]); }
   if (pathname === '/hls.js') { res.setHeader('Content-Type', 'text/javascript'); return fs.createReadStream(path.join(repo, 'node_modules/hls.js/dist/hls.min.js')).pipe(res); }
+  if (pathname === '/visit') { // each visit gets a new link, and the older ones stop working
+    visit++;
+    res.setHeader('Content-Type', 'text/html');
+    return res.end(html('Links that expire', `<video src="/slow-visit.mp4?token=${visit}" preload="metadata" muted></video>`));
+  }
   if (pathname.startsWith('/slow')) { // about 400 KB a second
+    if (pathname === '/slow-visit.mp4' && searchParams.get('token') !== String(visit)) { res.writeHead(403); return res.end(); }
     const data = fs.readFileSync(path.join(samples, 'clip.mp4'));
-    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': data.length });
-    let at = 0;
+    let at = Number(/bytes=(\d+)/.exec(req.headers.range ?? '')?.[1] ?? 0);
+    asked.push(at);
+    res.writeHead(req.headers.range ? 206 : 200, { 'Content-Type': 'video/mp4', 'Content-Length': data.length - at, 'Accept-Ranges': 'bytes', ...(req.headers.range && { 'Content-Range': `bytes ${at}-${data.length - 1}/${data.length}` }) });
     const timer = setInterval(() => { res.write(data.subarray(at, at += 40_000)); if (at >= data.length) { clearInterval(timer); res.end(); } }, 100);
     return res.on('close', () => clearInterval(timer));
   }
@@ -59,7 +68,31 @@ const web = await listen((req, res) => {
 
 const [mega, google, s3] = await Promise.all([fakeMega(), fakeGoogle(), fakeS3()]);
 const endpoints = { ...google.endpoints, mega: `${mega.url}/` };
-const site = await serveSite(endpoints);
+// Browsers slow down timers started by other timers, so one started by an answer from the network can overtake them.
+// That made uploads to MEGA hang now and then. This page saves videos while it also reads the library, over and over.
+const again = `<!doctype html><script type="module">
+  import { driverFor } from './lib/storage/index.js';
+  import { addVideo, readAccount, removeCopy } from './lib/library.js';
+  window.again = async () => {
+    const account = { ...JSON.parse(localStorage.getItem('vidvault.accounts')).find((a) => a.type === 'mega'), id: 'again' };
+    const until = Date.now() + 12_000;
+    const saved = [];
+    let hangs = false;
+    const save = async () => {
+      while (Date.now() < until && !hangs) {
+        const task = addVideo({ accounts: [account], choice: 'auto', blob: new Blob([new Uint8Array(1_400_000)]), thumbnail: new Blob([new Uint8Array(9000)]), details: { title: 'again ' + saved.length, ext: 'mp4' } });
+        const video = await Promise.race([task, new Promise((r) => setTimeout(r, 5000))]);
+        if (video) saved.push(video); else hangs = true;
+      }
+    };
+    const read = async () => { while (Date.now() < until && !hangs) { await readAccount(account).catch(() => {}); await new Promise((r) => setTimeout(r, Math.random() * 60)); } };
+    await Promise.all([save(), read()]);
+    if (hangs) return 'hangs after ' + saved.length;
+    for (const video of saved) await removeCopy([account], video, video.copies[0]);
+    return saved.length > 10 ? 'fine' : 'only ' + saved.length;
+  };
+</script>`;
+const site = await serveSite(endpoints, { 'again.html': again });
 const home = `${site.url}/vidvault/`;
 const extension = path.join(tmp('extension'), 'extension');
 fs.cpSync(path.join(repo, 'extension'), extension, { recursive: true });
@@ -74,7 +107,7 @@ const options = new firefox.Options().addArguments('-headless', '--width=1280', 
 if (process.env.FIREFOX_BIN) options.setBinary(process.env.FIREFOX_BIN);
 const driver = await new Builder().forBrowser('firefox').setFirefoxOptions(options)
   .setFirefoxService(new firefox.ServiceBuilder(process.env.GECKODRIVER).addArguments('--allow-system-access')).build();
-await driver.manage().setTimeouts({ script: 20_000 });
+await driver.manage().setTimeouts({ script: 40_000 });
 const shot = async (name) => { if (shots) try { fs.writeFileSync(path.join(shots, `${name}${process.env.DARK ? '-dark' : ''}.png`), await driver.takeScreenshot(), 'base64'); } catch { /* some windows cannot be captured */ } };
 const button = (text) => driver.wait(until.elementLocated(By.xpath(`//button[normalize-space()='${text}'][not(ancestor::*[@hidden])]`)), 8000);
 const fill = async (values) => { for (const [name, value] of Object.entries(values)) { const el = await driver.findElement(By.css(`dialog [name=${name}]`)); await el.clear(); await el.sendKeys(value); } };
@@ -198,6 +231,70 @@ try {
       });
     });
 
+    const row = () => driver.executeScript('return document.querySelector("#jobs .item")?.innerText ?? ""');
+    const rowShows = (pattern, ms = 8000) => driver.wait(async () => pattern.test(await row()), ms).catch(async () => { throw new Error(`wanted ${pattern}, saw: ${await row()}`); });
+    const pressRow = async (label) => (await driver.wait(until.elementLocated(By.xpath(`//*[@id='jobs']/div[1]//button[text()='${label}']`)), 5000)).click();
+
+    await step('pauses, survives a restart of the extension and resumes', async () => {
+      await driver.get(`${web.url}/crawl`);
+      await sleep(1000);
+      const main = await driver.getWindowHandle();
+      await withPopup(async () => {
+        await pressSave('#videos');
+        await rowShows(/[6-9]\d\d KB of/);
+        await pressRow('Pause');
+        await rowShows(/Paused\n\d+ KB of 1\.[45] MB kept/);
+        await shot('ext-paused');
+        await inExtension("{ type: 'state', tabId: 0 }");
+        await driver.executeScript('setTimeout(() => browser.runtime.reload(), 200)'); // closes this tab
+        await sleep(2500);
+        await driver.switchTo().window(main);
+        await driver.switchTo().newWindow('tab');
+      });
+      await withPopup(async () => {
+        await rowShows(/Slow site\nPaused\n\d+ KB of 1\.[45] MB kept/);
+        asked.length = 0;
+        await pressRow('Resume');
+        await saved({ title: 'Slow site', page: '/crawl' });
+        assert.ok(asked.length === 1 && asked[0] > 400_000, `asked from ${asked}`);
+        assert.equal(await driver.executeScript('return browser.storage.local.get("unfinished").then((x) => x.unfinished.length)'), 0);
+        assert.deepEqual(await driver.executeScript(`return (async () => { const all = []; for await (const k of (await (await navigator.storage.getDirectory()).getDirectoryHandle('vidvault-unfinished')).keys()) all.push(k); return all; })()`), []);
+      });
+    });
+
+    await step('continues through a new link when the old one expired, and forgets a removed one', async () => {
+      await driver.get(`${web.url}/visit`);
+      await sleep(1000);
+      await withPopup(async () => {
+        await pressSave('#videos');
+        await rowShows(/[6-9]\d\d KB of/);
+        await pressRow('Pause');
+        visit++;
+        await pressRow('Resume');
+        await rowShows(/HTTP 403.*Reload the page.*\n\d+ KB of 1\.[45] MB kept/);
+        await shot('ext-expired');
+      });
+      await driver.get(`${web.url}/visit`);
+      await sleep(1000);
+      await withPopup(async () => {
+        asked.length = 0;
+        await pressSave('#videos');
+        await saved({ title: 'Links that expire', page: '/visit' });
+        assert.ok(asked.some((at) => at > 400_000) && !asked.slice(1).includes(0), `asked from ${asked}`);
+        assert.equal((await inExtension("{ type: 'state', tabId: 0 }")).value.jobs.filter((j) => j.title === 'Links that expire').length, 1);
+      });
+      await driver.get(`${web.url}/crawl`);
+      await sleep(1000);
+      await withPopup(async () => {
+        await pressSave('#videos');
+        await rowShows(/[3-9]\d\d KB of/);
+        await pressRow('Pause');
+        await pressRow('Remove');
+        await rowShows(/^(?!Slow site)/);
+        assert.equal(await driver.executeScript('return browser.storage.local.get("unfinished").then((x) => x.unfinished.length)'), 0);
+      });
+    });
+
     await step('a link sent from the gallery, to a page with an MKV in it', async () => {
       await driver.get(home);
       await (await button('Add video')).click();
@@ -259,6 +356,9 @@ try {
         await driver.wait(until.elementLocated(By.xpath(`//a[text()='${name}']`)), 20_000);
       }
       await shot('activity');
+      await driver.get(`${home}again.html`);
+      const result = await driver.executeAsyncScript('const wait = setInterval(() => { if (!window.again) return; clearInterval(wait); window.again().then(arguments[0], (e) => arguments[0](String(e))); }, 50)');
+      assert.equal(result, 'fine');
       await driver.get(home);
       await driver.wait(async () => (await driver.findElements(By.css('.card img[src^=blob]'))).length === 4, 10_000);
       await sleep(400);

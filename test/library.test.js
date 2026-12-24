@@ -12,6 +12,8 @@ import { createQueue } from '../docs/lib/queue.js';
 import { driverFor, testAccount } from '../docs/lib/storage/index.js';
 import { megaLogin } from '../docs/lib/storage/mega.js';
 import { downloadFile, downloadStream } from '../extension/download.js';
+import { finished } from '../extension/download.js';
+import { keepPieces, memoryStore, stableUrl } from '../extension/keep.js';
 import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
 
 let clouds, accounts, samples, site;
@@ -202,6 +204,123 @@ test('says to reload the page when a link has expired', async () => {
   await assert.rejects(downloadFile(no, 'https://a.b/v.mp4', tools()), /HTTP 403.*Reload the page/);
   const pieces = async (url, options) => (url.endsWith('.ts') ? new Response('', { status: 403 }) : fetch(url, options));
   await assert.rejects(downloadStream(pieces, `${site.url}/master.m3u8`, tools()), /HTTP 403.*Reload the page/);
+});
+
+/** Serves the samples, counts the bytes it sends, and stops after a number of them. */
+function counting({ limit = Infinity, ranges = true, status, swap = (name) => name } = {}) {
+  const stop = new AbortController();
+  const seen = { bytes: 0, urls: [] };
+  const fetchIt = async (url, { headers, signal } = {}) => {
+    const name = swap(path.basename(new URL(url).pathname));
+    seen.urls.push(url);
+    if (status && !name.endsWith('.m3u8')) return new Response('', { status });
+    const all = new Headers(headers);
+    if (!ranges) all.delete('range');
+    const res = await fetch(`${site.url}/${name}`, { headers: all, signal });
+    const body = res.body.pipeThrough(new TransformStream({
+      async transform(chunk, controller) {
+        if (seen.bytes >= limit) { stop.abort(new Error('stopped')); signal.throwIfAborted(); }
+        for (let i = 0; i < chunk.length; i += 16384) controller.enqueue(chunk.slice(i, i + 16384));
+        seen.bytes += chunk.length;
+      },
+    }));
+    return Object.defineProperty(new Response(body, { status: res.status, headers: res.headers }), 'url', { value: url });
+  };
+  return { seen, get: fetchIt, tools: (store) => ({ signal: stop.signal, onStage() {}, store }) };
+}
+const read = async (b) => Buffer.from(await b.arrayBuffer());
+
+test('an unfinished file continues, also through a new link', async () => {
+  const original = fs.readFileSync(path.join(samples, 'clip.mp4'));
+  const store = memoryStore();
+  const first = counting({ limit: 700_000 });
+  await assert.rejects(downloadFile(first.get, 'https://a.b/clip.mp4?token=one', first.tools(store)), /stopped/);
+  const { bytes, total, done } = await store.kept();
+  assert.ok(bytes >= 600_000 && total === original.length && !done, `${bytes} of ${total}`);
+
+  const expired = counting({ status: 403 });
+  await assert.rejects(downloadFile(expired.get, 'https://a.b/clip.mp4?token=one', expired.tools(store)), /Reload the page/);
+  assert.equal((await store.kept()).bytes, bytes);
+
+  const second = counting();
+  const file = await downloadFile(second.get, 'https://c.d/clip.mp4?token=two', second.tools(store));
+  assert.ok((await read(file.blob)).equals(original));
+  assert.ok(second.seen.bytes <= original.length - bytes + 65536, `sent ${second.seen.bytes}`);
+  assert.ok((await read((await finished(store)).blob)).equals(original)); // for when only the upload is missing
+});
+
+test('an unfinished file starts over when it changed or the site cannot continue', async () => {
+  const original = fs.readFileSync(path.join(samples, 'clip.mp4'));
+  const changed = Buffer.from(original);
+  changed.fill(7, 0, 900_000); // same size, other contents
+  fs.writeFileSync(path.join(samples, 'changed.mp4'), changed);
+  for (const options of [{ swap: () => 'changed.mp4' }, { swap: () => 'clip.webm' }, { ranges: false }]) {
+    const store = memoryStore();
+    const first = counting({ limit: 500_000 });
+    await assert.rejects(downloadFile(first.get, 'https://a.b/clip.mp4', first.tools(store)));
+    const second = counting(options);
+    const file = await downloadFile(second.get, 'https://a.b/clip.mp4', second.tools(store));
+    assert.ok((await read(file.blob)).equals(fs.readFileSync(path.join(samples, options.swap?.() ?? 'clip.mp4'))), JSON.stringify(options));
+  }
+});
+
+test('an unfinished stream continues, and gives the same video as in one go', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() }); // files carry the time they were made
+  for (const name of ['master.m3u8', 'locked.m3u8', 'split.m3u8']) {
+    const whole = counting();
+    const expected = await read((await downloadStream(whole.get, `https://a.b/${name}`, whole.tools(memoryStore()))).blob);
+    const store = memoryStore();
+    const first = counting({ limit: whole.seen.bytes * 0.6 });
+    await assert.rejects(downloadStream(first.get, `https://a.b/${name}?token=one`, first.tools(store)), /stopped/);
+    assert.ok((await store.kept()).bytes > 100_000, `${name} kept ${(await store.kept()).bytes}`);
+    const second = counting();
+    const file = await downloadStream(second.get, `https://a.b/${name}?token=two`, second.tools(store));
+    assert.ok((await read(file.blob)).equals(expected), name);
+    assert.ok(second.seen.bytes < whole.seen.bytes * 0.8, `${name} sent ${second.seen.bytes} of ${whole.seen.bytes}`);
+    assert.deepEqual((await store.names()).sort(), ['joined', 'meta.json']);
+  }
+});
+
+test('kept pieces of a stream are dropped when the site now sends another video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const other = (name) => (/\.ts$/.test(name) ? `other-${name}` : name);
+  for (const file of fs.readdirSync(samples).filter((f) => /^stream\d+\.ts$/.test(f))) { const data = fs.readFileSync(path.join(samples, file)); data[100] ^= 1; fs.writeFileSync(path.join(samples, `other-${file}`), data); }
+  const store = memoryStore();
+  const first = counting({ limit: 900_000 });
+  await assert.rejects(downloadStream(first.get, 'https://a.b/master.m3u8', first.tools(store)), /stopped/);
+  const fresh = counting({ swap: other });
+  const expected = await read((await downloadStream(fresh.get, 'https://a.b/master.m3u8', fresh.tools(memoryStore()))).blob);
+  const second = counting({ swap: other });
+  assert.ok((await read((await downloadStream(second.get, 'https://a.b/master.m3u8', second.tools(store))).blob)).equals(expected));
+});
+
+test('what a request brought in is kept when the reader stops it halfway', async () => {
+  const data = new Uint8Array(crypto.randomBytes(1_000_000));
+  const answer = async (url, { headers }) => {
+    const from = Number(/=(\d+)/.exec(new Headers(headers).get('range'))[1]);
+    return new Response(new ReadableStream({ start(c) { c.enqueue(data.subarray(from, from + 400_000)); } }), { status: 206, headers: { 'Content-Range': `bytes ${from}-999999/1000000` } });
+  };
+  const store = memoryStore();
+  const stop = new AbortController();
+  const res = await (await keepPieces(answer, store)).fetch('https://a.b/seg.ts', { headers: { Range: 'bytes=0-' }, signal: stop.signal });
+  await res.body.getReader().read();
+  stop.abort();
+  await new Promise((r) => { setTimeout(r, 20); });
+  assert.equal((await store.kept()).bytes, 400_000);
+});
+
+test('pieces that differ only in what looks like a token are never mixed up', async () => {
+  assert.equal(stableUrl('https://a.b/x/v.mp4?token=abc&id=5&e=1766600000'), stableUrl('https://c.d/x/v.mp4?id=5&token=xyz'));
+  assert.notEqual(stableUrl('https://a.b/seg?n=1'), stableUrl('https://a.b/seg?n=2'));
+  const list = fs.readFileSync(path.join(samples, 'stream.m3u8'), 'utf8');
+  const odd = async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === '/odd.m3u8') return new Response(list.replace(/^(\w+\.ts)$/gm, 'piece?token=$1'));
+    return fetch(`${site.url}/${searchParams.get('token')}`, options);
+  };
+  const plain = await read((await downloadStream(get, `${site.url}/stream.m3u8`, tools())).blob);
+  const store = memoryStore();
+  assert.ok((await read((await downloadStream(odd, 'https://a.b/odd.m3u8', { ...tools(), store })).blob)).equals(plain));
 });
 
 test('the extension carries the same shared code as the site (npm run sync)', () => {

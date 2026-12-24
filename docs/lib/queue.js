@@ -36,8 +36,8 @@ export function createQueue({ onChange = () => {}, onFinish = () => {} } = {}) {
   }
   const find = (id) => jobs.find((j) => j.id === id);
   return {
-    add(title, kind, task) {
-      const job = { id: randomId(), title, kind, task, status: 'queued', updatedAt: Date.now() };
+    add(title, kind, task, { id = randomId(), status = 'queued' } = {}) {
+      const job = { id, title, kind, task, status, updatedAt: Date.now() };
       jobs.unshift(job);
       onChange();
       start();
@@ -54,8 +54,12 @@ export function createQueue({ onChange = () => {}, onFinish = () => {} } = {}) {
       const job = find(id);
       if (['error', 'cancelled'].includes(job?.status)) { job.status = 'queued'; onChange(); start(); }
     },
-    clear() {
-      jobs.splice(0, jobs.length, ...jobs.filter((j) => ['queued', 'running'].includes(j.status)));
+    remove(id) {
+      const at = jobs.findIndex((j) => j.id === id);
+      if (at >= 0 && !['queued', 'running'].includes(jobs[at].status)) { jobs.splice(at, 1); onChange(); }
+    },
+    clear(finished = ['done', 'error', 'cancelled']) {
+      jobs.splice(0, jobs.length, ...jobs.filter((j) => !finished.includes(j.status)));
       onChange();
     },
   };

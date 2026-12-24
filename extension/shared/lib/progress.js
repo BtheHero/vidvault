@@ -5,21 +5,22 @@ export function createMeter(now = Date.now) {
   let samples = [];
   let latest = { loaded: null, total: null, estimated: false };
   return {
-    update({ loaded = null, total = null, estimated = false } = {}) {
-      latest = { loaded, total, estimated };
-      if (loaded === null) { samples = []; return; }
+    update({ loaded = null, total = null, estimated = false, moved = loaded } = {}) {
+      // moved: what came over the network, when that is less than what there is because some was kept from before
+      latest = { loaded, total, estimated, moved };
+      if (moved === null) { samples = []; return; }
       const at = now();
       // Uploads that start over, for example after a failed piece, must not count as negative speed.
-      if (samples.length && loaded < samples.at(-1).loaded) samples = [];
-      if (!samples.length || at - samples.at(-1).at >= 200) samples.push({ at, loaded });
+      if (samples.length && moved < samples.at(-1).moved) samples = [];
+      if (!samples.length || at - samples.at(-1).at >= 200) samples.push({ at, moved });
       while (samples.length > 2 && at - samples[1].at > WINDOW) samples.shift();
     },
     read() {
-      const { loaded, total } = latest;
+      const { loaded, total, moved } = latest;
       const first = samples[0];
       const time = first ? now() - first.at : 0; // up to now, so a stalled transfer slows down
-      const speed = time >= 1000 ? (loaded - first.loaded) / time * 1000 : null;
-      return { ...latest, speed, left: speed && total ? Math.max(0, total - loaded) / speed : null };
+      const speed = time >= 1000 ? (moved - first.moved) / time * 1000 : null;
+      return { loaded, total, estimated: latest.estimated, speed, left: speed && total ? Math.max(0, total - loaded) / speed : null };
     },
   };
 }

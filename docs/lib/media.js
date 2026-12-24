@@ -9,11 +9,11 @@ const OTHER = { 'video/x-msvideo': 'avi', 'video/x-flv': 'flv', 'video/x-ms-wmv'
  * Repackages everything in an Input as MP4, or WebM where MP4 cannot hold it. Picture and sound are copied as they
  * are, never converted, so this is quick and lossless. Returns null when no container fits.
  */
-export async function repackage(makeInput, { signal, onProgress = () => {} } = {}) {
+export async function repackage(makeInput, { signal, onProgress = () => {}, temp: makeTemp = createTemp } = {}) {
   const { Conversion, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat } = await mediabunny();
   for (const [ext, format] of [['mp4', new Mp4OutputFormat({ fastStart: false })], ['webm', new WebMOutputFormat()]]) {
     signal?.throwIfAborted();
-    const temp = await createTemp();
+    const temp = await makeTemp();
     const input = await makeInput();
     // Counts what is written, which is as good as counting what was downloaded.
     let written = 0;

@@ -1,6 +1,7 @@
 /* globals browser */
 import { classify, cleanTitle, findInPage, planCandidates, readManifest, visibleItems } from './detect.js';
-import { downloadFile, downloadStream } from './download.js';
+import { downloadFile, downloadStream, finished } from './download.js';
+import { openStore, removeStore, stableUrl, sweepStores } from './keep.js';
 import { addVideo } from './shared/lib/library.js';
 import { prepare } from './shared/lib/media.js';
 import { createQueue } from './shared/lib/queue.js';
@@ -12,9 +13,9 @@ const MARK = 'x-vidvault-request';
 const tabs = new Map(); // tab id -> { page, items: Map<url, item> }
 
 // site: address of the connected gallery. accounts: its storage connections, copied from there.
-const settings = async () => ({ site: '', accounts: [], choice: 'auto', showButton: true, ...(await browser.storage.local.get()) });
+const settings = () => browser.storage.local.get({ site: '', accounts: [], choice: 'auto', showButton: true });
 const publicAccounts = (accounts) => accounts.map(({ id, name }) => ({ id, name }));
-sweepTemp(0); // nothing survives a restart of Firefox
+sweepTemp(0); // only what keep.js holds survives a restart of Firefox
 
 /* ---------- noticing videos as pages load them ---------- */
 
@@ -122,44 +123,110 @@ async function tellGallery() {
   }
 }
 
-async function start({ title, pageUrl, choice, fetchVideo }) {
-  const prefs = await settings();
-  if (!prefs.accounts.length) throw new Error('Connect the extension to your gallery first. Open your VidVault site and press this extension’s button.');
-  return queue.add(title, 'save', async (tools) => {
-    const file = await fetchVideo(tools);
-    let ready;
-    try {
-      ready = await prepare(file.blob, { name: file.name, type: file.type, ...tools });
-      const { accounts } = await settings();
-      return await addVideo({
-        accounts, choice: choice ?? prefs.choice, blob: ready.blob, thumbnail: ready.thumbnail, signal: tools.signal, onStage: tools.onStage,
-        details: { ...ready.details, ext: ready.ext, title, pageUrl },
-      });
-    } finally {
-      await ready?.cleanup();
-      await file.cleanup?.();
-    }
-  });
+const MONTH = 30 * 24 * 3600 * 1000;
+/*
+ * Saves that are not done yet: id -> { id, title, pageUrl, choice, source, at, secret }
+ * source: { candidates } addresses to try, { link, referer } a page to look in, or { held: true } when the store has it all
+ * secret: from a private window, so it is never written down
+ */
+const records = new Map();
+const kept = new Map(); // id -> what the store of a stopped save holds
+const writeRecords = () => browser.storage.local.set({
+  unfinished: [...records.values()].filter((r) => !r.secret).map(({ secret, ...r }) => ({
+    // Logins stay out of storage. After a restart Firefox adds its own cookies, or the page has to be opened again.
+    ...r, source: r.source.candidates ? { candidates: r.source.candidates.map(({ headers: { cookie, authorization, ...headers } = {}, ...item }) => ({ ...item, headers })) } : r.source,
+  })),
+});
+async function forget(id) {
+  records.delete(id);
+  kept.delete(id);
+  await writeRecords();
+  await removeStore(id);
 }
 
-async function fetchCandidate(item, tools) {
-  const { get, done } = asPage(item);
+const restored = (async () => {
+  navigator.storage.persist?.().catch(() => {});
+  const { unfinished = [] } = await browser.storage.local.get('unfinished');
+  for (const record of unfinished.filter((r) => Date.now() - r.at < MONTH)) {
+    records.set(record.id, record);
+    kept.set(record.id, await (await openStore(record.id)).kept());
+    queue.add(record.title, 'save', (tools) => work(record, tools), { id: record.id, status: 'cancelled' });
+  }
+  await sweepStores([...records.keys()]);
+  if (unfinished.length !== records.size) await writeRecords();
+  if (records.size) notify(records.size === 1 ? 'One video is unfinished' : `${records.size} videos are unfinished`, 'Press the extension’s button to resume.');
+})().catch((err) => console.error(err));
+
+/** Downloads and uploads. Whatever stops it, the store keeps what was downloaded for the next try. */
+async function work(record, tools) {
+  const store = await openStore(record.id);
+  let ready;
+  let video;
   try {
-    const file = await (item.kind === 'stream' ? downloadStream : downloadFile)(get, item.url, { ...tools, length: item.length });
-    return { ...file, name: new URL(item.url).pathname };
-  } finally { done(); }
+    const { source } = record;
+    const file = await finished(store) ?? await (source.link ? fetchLink(source.link, source.referer, tools, store) : fetchFirst(source.candidates ?? [], tools, store));
+    ready = await prepare(file.blob, { name: file.name, type: file.type, ...tools });
+    const { accounts, choice } = await settings();
+    video = await addVideo({
+      accounts, choice: record.choice ?? choice, blob: ready.blob, thumbnail: ready.thumbnail, signal: tools.signal, onStage: tools.onStage,
+      details: { ...ready.details, ext: ready.ext, title: record.title, pageUrl: record.pageUrl },
+    });
+  } catch (err) {
+    kept.set(record.id, await store.kept().catch(() => null));
+    throw err;
+  } finally { await ready?.cleanup(); }
+  await forget(record.id);
+  return video;
+}
+
+/** Finds the unfinished save of the same video, so that saving it again from a reloaded page continues that one. */
+function findStopped({ pageUrl, source }) {
+  const stopped = new Set(queue.list().filter((j) => ['error', 'cancelled'].includes(j.status)).map((j) => j.id));
+  const alike = (a, b, page) => a.kind === b.kind && (a.url === b.url || (page && (stableUrl(a.url) === stableUrl(b.url) || (a.length && b.length && Math.abs(a.length - b.length) < 1))));
+  return [...records.values()].find((r) => stopped.has(r.id) && (source.link ? r.source.link === source.link
+    : source.candidates?.some((a) => r.source.candidates?.some((b) => alike(a, b, samePage(r.pageUrl, pageUrl))))));
+}
+
+async function start({ title, pageUrl, choice, source, blob, secret = false }) {
+  await restored;
+  if (!(await settings()).accounts.length) throw new Error('Connect the extension to your gallery first. Open your VidVault site and press this extension’s button.');
+  const old = blob ? null : findStopped({ pageUrl, source });
+  if (old) {
+    Object.assign(old, { source, at: Date.now(), secret: old.secret || secret }, choice && { choice });
+    await writeRecords();
+    queue.retry(old.id);
+    return old.id;
+  }
+  const record = { id: randomId(), title, pageUrl, choice, source, at: Date.now(), secret };
+  if (blob) {
+    const store = await openStore(record.id);
+    await store.put('f.000000', blob);
+    await store.setMeta({ done: 'file', type: blob.type, total: blob.size, name: '' });
+  }
+  records.set(record.id, record);
+  await writeRecords();
+  return queue.add(title, 'save', (tools) => work(record, tools), { id: record.id });
+}
+
+async function fetchCandidate(item, tools, store) {
+  const { get, done } = asPage(item);
+  try { return await (item.kind === 'stream' ? downloadStream : downloadFile)(get, item.url, { ...tools, length: item.length, store }); } finally { done(); }
 }
 
 /** Tries each candidate in turn. The first one's problem is the one worth reporting. */
-async function fetchFirst(candidates, tools) {
+async function fetchFirst(candidates, tools, store) {
+  const isBegun = async (item) => (await store.meta()).from === stableUrl(item.url);
+  const order = [];
+  for (const item of candidates) if (await isBegun(item)) order.unshift(item); else order.push(item);
   let failure;
-  for (const item of candidates) {
-    try { return await fetchCandidate(item, tools); } catch (err) { if (tools.signal.aborted) throw err; failure ??= err; }
+  for (const item of order) {
+    // Once part of the right video is here, trying another address would only throw that away.
+    try { return await fetchCandidate(item, tools, store); } catch (err) { if (tools.signal.aborted || await isBegun(item)) throw err; failure ??= err; }
   }
-  throw failure;
+  throw failure ?? new Error('Nothing is left of this video. Save it again from its page.');
 }
 
-async function fetchLink(link, referer, tools) {
+async function fetchLink(link, referer, tools, store) {
   tools.onStage('Opening the link');
   const { get, done } = asPage({ url: link, referer });
   let candidates;
@@ -176,7 +243,7 @@ async function fetchLink(link, referer, tools) {
     }
   } finally { done(); }
   if (!candidates.length) throw new Error('No video was found at that link. Open the page, press play, and save it from there.');
-  return fetchFirst(candidates, tools);
+  return fetchFirst(candidates, tools, store);
 }
 
 /** target: { video } a player, { item } the address of a detected file, or {} for whatever the page loaded. */
@@ -188,15 +255,15 @@ async function save(tab, target) {
     if (/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(new URL(target.video?.frameUrl ?? tab.url).hostname)) throw new Error('YouTube videos cannot be saved with this extension.');
     throw new Error('No video file was found on this page. Press play and try again. Some sites build their videos in a way that cannot be saved.');
   }
-  return start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, fetchVideo: (tools) => fetchFirst(candidates, tools) });
+  return start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, source: { candidates }, secret: tab.incognito });
 }
 
-const saveBlob = (tab, blob) => start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, fetchVideo: async () => ({ blob, type: blob.type, name: '' }) });
-const saveLink = (link, { referer, choice } = {}) => {
+const saveBlob = (tab, blob) => start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, source: { held: true }, blob, secret: tab.incognito });
+const saveLink = (link, { referer, choice, secret } = {}) => {
   const url = new URL(link);
   if (!/^https?:$/.test(url.protocol)) throw new Error('Only web links can be saved.');
   const name = decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) ?? '').replace(/\.\w{2,5}$/, '');
-  return start({ title: name || url.hostname, pageUrl: url.href, choice, fetchVideo: (tools) => fetchLink(url.href, referer, tools) });
+  return start({ title: name || url.hostname, pageUrl: url.href, choice, source: { link: url.href, referer }, secret });
 };
 
 /* ---------- messages from the popup, pages and the gallery ---------- */
@@ -204,14 +271,16 @@ const saveLink = (link, { referer, choice } = {}) => {
 const fromGallery = async (sender) => { const { site } = await settings(); return Boolean(site && sender.frameId === 0 && sender.url?.startsWith(site)); };
 const handlers = {
   async state({ tabId }) {
+    await restored;
     const { site, accounts, choice } = await settings();
     const items = visibleItems([...tabState(tabId).items.values()]).map(({ headers, ...item }) => item);
-    return { site, accounts: publicAccounts(accounts), choice, items, jobs: queue.list().slice(0, 6) };
+    return { site, accounts: publicAccounts(accounts), choice, items, jobs: queue.list().filter((j, i) => i < 6 || j.status !== 'done').map((j) => ({ ...j, kept: kept.get(j.id) ?? null })) };
   },
   async save({ tabId, target }) { return save(await browser.tabs.get(tabId), target); },
   cancel: ({ id }) => queue.cancel(id),
   retry: ({ id }) => queue.retry(id),
-  clear: () => queue.clear(),
+  async remove({ id }) { queue.remove(id); if (!queue.list().some((j) => j.id === id)) await forget(id); },
+  clear: () => queue.clear(['done']),
   // From the button on a player. A blob is sent along when the page holds the whole file in memory.
   savePlayer: ({ video, blob }, sender) => (blob ? saveBlob(sender.tab, blob) : save(sender.tab, { video })),
   async connect({ site, accounts }, sender) {
@@ -219,7 +288,7 @@ const handlers = {
     await browser.storage.local.set({ site, accounts });
   },
   async sync({ accounts }, sender) { if (await fromGallery(sender)) await browser.storage.local.set({ accounts }); },
-  async saveLink({ link, choice }, sender) { if (await fromGallery(sender)) await saveLink(link, { choice }); },
+  async saveLink({ link, choice }, sender) { if (await fromGallery(sender)) await saveLink(link, { choice, secret: sender.tab.incognito }); },
 };
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!Object.hasOwn(handlers, message?.type)) return undefined;
@@ -231,7 +300,7 @@ browser.menus.create({ id: 'link', title: 'Save video from this link to VidVault
 browser.menus.create({ id: 'page', title: 'Save video on this page to VidVault', contexts: ['page', 'frame'] });
 browser.menus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'link') await saveLink(info.linkUrl, { referer: tab.url });
+    if (info.menuItemId === 'link') await saveLink(info.linkUrl, { referer: tab.url, secret: tab.incognito });
     else await save(tab, info.menuItemId === 'video' ? { video: { src: info.srcUrl, frameUrl: info.frameUrl ?? tab.url } } : {});
   } catch (err) { notify('Could not save the video', err.message); }
 });

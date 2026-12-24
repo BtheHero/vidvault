@@ -54,11 +54,17 @@ function buildJob(j) {
   const bar = el('progress', { max: 1, hidden: j.status !== 'running' });
   const text = el('div', { className: j.status === 'error' ? 'err' : 'soft num' });
   const more = el('div', { className: 'soft num transfer' });
+  const tell = (label, type) => el('button', { textContent: label, onclick: () => ask({ type, id: j.id }).then(refresh) });
   const node = el('div', { className: 'item' }, el('div', { className: 'grow' }, el('div', { className: 'clip', textContent: j.title }), bar, text, more),
-    j.status !== 'done' && el('button', { textContent: active ? 'Cancel' : 'Try again', onclick: () => ask({ type: active ? 'cancel' : 'retry', id: j.id }).then(refresh) }));
+    active && tell('Pause', 'cancel'), ['error', 'cancelled'].includes(j.status) && el('div', { className: 'stack tight' }, tell(j.kept?.bytes || j.status === 'cancelled' ? 'Resume' : 'Try again', 'retry'), tell('Remove', 'remove')));
   return { status: j.status, node, bar, text, more };
 }
+function describeKept(kept) {
+  if (!kept?.bytes) return '';
+  return kept.done ? `${bytes(kept.bytes)} downloaded, not uploaded yet` : `${bytes(kept.bytes)}${kept.total ? ` of ${bytes(kept.total)}` : ''} kept`;
+}
 function drawJobs(jobs) {
+  $('clear').hidden = !jobs.some((j) => j.status === 'done');
   let changed = jobs.length !== rows.size;
   for (const id of rows.keys()) if (!jobs.some((j) => j.id === id)) { rows.delete(id); changed = true; }
   for (const j of jobs) {
@@ -66,9 +72,9 @@ function drawJobs(jobs) {
     const { bar, text, more } = rows.get(j.id);
     if (j.progress == null) bar.removeAttribute('value'); else bar.value = j.progress;
     text.textContent = {
-      queued: 'Waiting', running: j.stage + (j.progress != null ? ` ${Math.round(j.progress * 100)}%` : ''), done: ['Saved', bytes(j.size)].filter(Boolean).join(' · '), error: j.error, cancelled: 'Cancelled',
+      queued: 'Waiting', running: j.stage + (j.progress != null ? ` ${Math.round(j.progress * 100)}%` : ''), done: ['Saved', bytes(j.size)].filter(Boolean).join(' · '), error: j.error, cancelled: 'Paused',
     }[j.status];
-    more.textContent = describeTransfer(j.transfer ?? {});
+    more.textContent = j.transfer ? describeTransfer(j.transfer) : ['error', 'cancelled'].includes(j.status) ? describeKept(j.kept) : '';
   }
   // Rows stay in place while only numbers change, so buttons do not vanish under the pointer.
   if (changed) $('jobs').replaceChildren(...jobs.map((j) => rows.get(j.id).node));

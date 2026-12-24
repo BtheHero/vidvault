@@ -1,6 +1,6 @@
 {
   "name": "vidvault",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Video gallery for GitHub Pages that keeps its files in your own Google Drive, MEGA or S3-compatible storage, with a Firefox extension that saves videos to it",
   "type": "module",

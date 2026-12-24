@@ -44,7 +44,17 @@ Open your VidVault site, press the extension's toolbar button and choose **Conne
 - Or right-click a video, a link or the page.
 - Or press **Add video** on the site to upload files, or to paste a link when the extension is connected.
 
-Firefox downloads the video with your own connection and login, then uploads it. **Keep Firefox open until it finishes.** Closing it loses what was in progress.
+Firefox downloads the video with your own connection and login, then uploads it. Keep Firefox open while it works.
+
+### Continue an unfinished save
+
+The extension's window lists saves that stopped because you pressed **Pause**, the connection failed or Firefox was closed. Press **Resume** to go on with what was already downloaded. If the video's link has expired, reload the page, press play and save it again: that continues the same download.
+
+- Before continuing, a little of what was kept is compared with what the site sends now. If they differ, the download starts over.
+- If only the upload was missing, the upload starts again and nothing is downloaded twice.
+- Some sites do not allow continuing a plain file. Those start over.
+- What was downloaded takes up space on your computer until the video is saved or you press **Remove**, or for 30 days. A stream needs up to twice its size while it is being joined.
+- Logins for the site are not written down, and saves from private windows are not remembered after a restart.
 
 ### What cannot be saved
 

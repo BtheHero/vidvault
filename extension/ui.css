@@ -15,6 +15,7 @@ label.field { display: grid; gap: .25rem; font-weight: 600; } .check { display: 
 .item { display: flex; gap: .7rem; align-items: center; padding: .6rem 0; border-top: 1px solid var(--line); }
 .item img { width: 72px; aspect-ratio: 16/9; object-fit: cover; border-radius: 5px; background: #000; }
 .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stack.tight { gap: .35rem; }
 .num { font-variant-numeric: tabular-nums; }
 progress { width: 100%; height: 5px; accent-color: var(--accent); }
 body.popup { width: 380px; padding: 1rem; } body.options { max-width: 520px; margin: 0 auto; padding: 2.5rem 1rem; }
