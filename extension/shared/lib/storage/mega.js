@@ -1,6 +1,6 @@
 import { Storage } from '../../vendor/megajs.js';
 import endpoints from '../endpoints.js';
-import { sleep } from '../util.js';
+import { exclusive, sleep } from '../util.js';
 
 const FOLDER = 'VidVault';
 const options = () => ({ keepalive: false, gateway: endpoints.mega });
@@ -27,6 +27,10 @@ export function createMega(config) {
     session ??= (async () => {
       const storage = Storage.fromJSON({ ...config, options: { ...options(), email: config.email } });
       await storage.ready;
+      // megajs loses files that MEGA lists before their folder, so remember where each one belongs.
+      storage.parents = new Map();
+      const add = storage._importFile;
+      storage._importFile = function remember(node) { this.parents.set(node.h, node.p); return add.call(this, node); };
       await storage.reload(true);
       storage.status = 'ready'; // megajs leaves restored sessions marked as closed
       return storage;
@@ -36,7 +40,17 @@ export function createMega(config) {
     });
     return session;
   }
-  const folderOf = (storage) => storage.root.children?.find((f) => f.directory && f.name === FOLDER);
+  const inside = (storage, ids) => Object.values(storage.files).filter((f) => ids.includes(storage.parents.get(f.nodeId)));
+  /** Usually one. MEGA allows several folders with the same name, and two saves at once used to make two. */
+  const foldersOf = (storage) => inside(storage, [storage.root.nodeId]).filter((f) => f.directory && f.name === FOLDER)
+    .sort((a, b) => a.timestamp - b.timestamp || (a.nodeId < b.nodeId ? -1 : 1));
+  async function folder() {
+    const [known] = foldersOf(await connect());
+    return known ?? exclusive(`mega-folder:${config.user}`, async () => {
+      const storage = await connect(true); // someone else may have made it by now
+      return foldersOf(storage)[0] ?? storage.mkdir(FOLDER);
+    });
+  }
   async function find(id) {
     const file = (await connect()).files[id] ?? (await connect(true)).files[id];
     if (!file) throw Object.assign(new Error('The file is no longer in this MEGA account.'), { status: 404 });
@@ -49,24 +63,23 @@ export function createMega(config) {
       return { total: info.spaceTotal, free: Math.max(0, info.spaceTotal - info.spaceUsed) };
     },
     async list() {
-      const files = folderOf(await connect(true))?.children ?? [];
-      return files.filter((f) => !f.directory).map((f) => ({ id: f.nodeId, name: f.name ?? '', size: f.size }));
+      const storage = await connect(true);
+      return inside(storage, foldersOf(storage).map((f) => f.nodeId)).filter((f) => !f.directory).map((f) => ({ id: f.nodeId, name: f.name ?? '', size: f.size }));
     },
     async put(name, blob, { onProgress = () => {}, signal, replace } = {}) {
-      const storage = await connect();
-      const folder = folderOf(storage) ?? (await storage.mkdir(FOLDER));
+      const target = await folder();
       // megajs breaks, and never finishes, if MEGA confirms the last piece before it has worked out the file's key.
       // So that confirmation is held back until the key is there.
       const api = {
-        request: (...args) => folder.api.request(...args),
+        request: (...args) => target.api.request(...args),
         async fetch(url, init) {
-          const res = await folder.api.fetch(url, init);
+          const res = await target.api.fetch(url, init);
           const answer = await res.arrayBuffer();
           while (answer.byteLength && res.ok && !upload.key && !upload.destroyed) await sleep(5);
           return { status: res.status, arrayBuffer: async () => answer };
         },
       };
-      const upload = Object.create(folder, { api: { value: api } }).upload({ name, size: blob.size, target: folder });
+      const upload = Object.create(target, { api: { value: api } }).upload({ name, size: blob.size, target });
       upload.complete.catch(() => {}); // reported through the race below
       upload.on('progress', (p) => onProgress(p.bytesUploaded / blob.size));
       const failed = new Promise((_, reject) => {

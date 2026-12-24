@@ -152,6 +152,32 @@ test('refuses streams it should not or cannot save', async () => {
   fs.writeFileSync(path.join(samples, 'live.m3u8'), fs.readFileSync(path.join(samples, 'stream.m3u8'), 'utf8').replace(/#EXT-X-(ENDLIST|PLAYLIST-TYPE.*)/g, ''));
   await assert.rejects(downloadStream(get, `${site.url}/live.m3u8`, tools()), /live stream/);
 });
+test('MEGA: saves that start together share one folder, and no video goes missing', async () => {
+  const mega = await fakeMega();
+  const before = endpoints.mega;
+  endpoints.mega = `${mega.url}/`;
+  try {
+    const config = await megaLogin({ email: 'mock@test', password: 'mock' });
+    const account = (id) => ({ id, name: 'MEGA', type: 'mega', config });
+    const save = (id, title) => addVideo({ accounts: [account(id)], choice: 'auto', blob: new Blob([crypto.randomBytes(5000)]), thumbnail, details: { ...details, title } });
+    const titles = async (id) => (await readAccount(account(id))).map((v) => v.title).sort();
+    await Promise.all([save('x', 'one'), save('x', 'two'), save('y', 'three')]);
+    assert.deepEqual(await titles('z'), ['one', 'three', 'two']);
+    const [{ files }] = mega.state.users.values();
+    assert.equal(files.filter((f) => f.t === 1).length, 1);
+
+    files.reverse(); // files come before their folder
+    assert.deepEqual(await titles('z'), ['one', 'three', 'two']);
+
+    // A second folder, as older versions could make: move the folder's newest video there.
+    const [home] = files.filter((f) => f.t === 1);
+    files.push({ ...home, h: 'SECOND00' });
+    files.find((f) => f.t === 0 && f.s === 5000).p = 'SECOND00';
+    assert.deepEqual(await titles('z'), ['one', 'three', 'two']);
+    await save('z', 'four');
+    assert.deepEqual(await titles('x'), ['four', 'one', 'three', 'two']);
+  } finally { endpoints.mega = before; mega.close(); }
+});
 test('a dropped download continues where it stopped', async () => {
   const file = await downloadFile(get, `${site.url}/flaky.mp4`, tools());
   assert.ok(Buffer.from(await file.blob.arrayBuffer()).equals(fs.readFileSync(path.join(samples, 'clip.mp4'))));
