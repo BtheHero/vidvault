@@ -3,6 +3,7 @@ import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogl
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';
 import { makeThumbnail, prepare } from './lib/media.js';
 import { playable } from './lib/player.js';
+import { describeTransfer } from './lib/progress.js';
 import { createQueue } from './lib/queue.js';
 import { TYPE_NAMES, driverFor } from './lib/storage/index.js';
 import { fetchToTemp, sweepTemp } from './lib/temp.js';
@@ -296,7 +297,7 @@ async function fetchVideo(video, { signal, onStage }) {
     const account = library.accounts.find((a) => a.id === copy.accountId);
     const stage = `Downloading from ${account.name}`;
     onStage(stage, 0);
-    try { return await fetchToTemp(driverFor(account), copy.file, video.size, { signal, onProgress: (p) => onStage(stage, p) }); } catch (err) { if (signal.aborted) throw err; failure = err; }
+    try { return await fetchToTemp(driverFor(account), copy.file, video.size, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * video.size, total: video.size }) }); } catch (err) { if (signal.aborted) throw err; failure = err; }
   }
   throw failure;
 }
@@ -373,22 +374,40 @@ function activityPage(holder) {
   const clear = h('button', { className: 'btn', onclick: () => queue.clear() }, 'Clear finished');
   holder.append(h('div', { className: 'stack' }, h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Activity'), clear),
     h('p', { className: 'soft' }, 'Uploads, copies and downloads made on this page. Keep the tab open until they finish. Videos saved by the extension are listed in its own window.'), list));
-  const bar = (value) => { const p = h('progress', { max: 1 }); if (value !== null) p.value = value; return p; };
   const DONE = { save: 'Saved', copy: 'Copied', download: 'Downloaded' };
+  const rows = new Map(); // job id -> the parts that change while it runs
+  const build = (j) => {
+    const active = ['queued', 'running'].includes(j.status);
+    const bar = h('progress', { max: 1, hidden: j.status !== 'running' });
+    const text = h('span', { className: j.status === 'error' ? 'err' : 'hint num' });
+    const el = h('div', { className: 'job' },
+      h('div', { className: 'row' },
+        h('div', { className: 'title grow' }, j.status === 'done' && j.videoId ? h('a', { href: `#/v/${j.videoId}` }, j.title) : j.title),
+        active && h('button', { className: 'btn small', onclick: () => queue.cancel(j.id) }, 'Cancel'),
+        ['error', 'cancelled'].includes(j.status) && h('button', { className: 'btn small', onclick: () => queue.retry(j.id) }, 'Try again')),
+      bar, text);
+    return { status: j.status, el, bar, text };
+  };
   drawJobs = () => {
     if (!list.isConnected) return;
     const jobs = queue.list();
     clear.hidden = !jobs.some((j) => !['queued', 'running'].includes(j.status));
-    list.replaceChildren(...(jobs.length ? jobs.map((j) => h('div', { className: 'job' },
-      h('div', { className: 'row' },
-        h('div', { className: 'title grow' }, j.status === 'done' && j.videoId ? h('a', { href: `#/v/${j.videoId}` }, j.title) : j.title),
-        ['queued', 'running'].includes(j.status) && h('button', { className: 'btn small', onclick: () => queue.cancel(j.id) }, 'Cancel'),
-        ['error', 'cancelled'].includes(j.status) && h('button', { className: 'btn small', onclick: () => queue.retry(j.id) }, 'Try again')),
-      j.status === 'running' && bar(j.progress),
-      h('span', { className: j.status === 'error' ? 'err' : 'hint' },
-        { queued: 'Waiting', running: j.stage + (j.progress != null ? ` ${Math.round(j.progress * 100)}%` : ''), done: `${DONE[j.kind]} ${ago(j.updatedAt)}`, cancelled: 'Cancelled', error: j.error }[j.status])))
-      : [h('p', { className: 'soft' }, 'Nothing yet.')]));
+    let changed = jobs.length !== rows.size || !jobs.length;
+    for (const id of rows.keys()) if (!jobs.some((j) => j.id === id)) { rows.delete(id); changed = true; }
+    for (const j of jobs) {
+      if (rows.get(j.id)?.status !== j.status) { rows.set(j.id, build(j)); changed = true; }
+      const { bar, text } = rows.get(j.id);
+      if (j.progress == null) bar.removeAttribute('value'); else bar.value = j.progress;
+      text.textContent = {
+        queued: 'Waiting', running: [j.stage + (j.progress != null ? ` ${Math.round(j.progress * 100)}%` : ''), describeTransfer(j.transfer ?? {})].filter(Boolean).join(' · '),
+        done: [`${DONE[j.kind]} ${ago(j.updatedAt)}`, bytes(j.size)].filter(Boolean).join(' · '), cancelled: 'Cancelled', error: j.error,
+      }[j.status];
+    }
+    // Rows stay in place while only numbers change, so buttons do not vanish under the pointer.
+    if (changed) list.replaceChildren(...(jobs.length ? jobs.map((j) => rows.get(j.id).el) : [h('p', { className: 'soft' }, 'Nothing yet.')]));
   };
+  const timer = setInterval(() => { if (queue.active()) drawJobs(); }, 1000); // keeps the speed honest when nothing arrives
+  leave = () => clearInterval(timer);
   drawJobs();
 }
 

@@ -1,3 +1,5 @@
+export { bytes } from './lib/progress.js';
+
 /** Builds DOM nodes. Text always goes in as text, never as HTML. */
 export function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
@@ -49,13 +51,6 @@ export function confirmDialog(title, text, action, run) {
 
 export const field = (label, props, hint) => h('label', { className: 'field' }, label, h(props.options ? 'select' : 'input', { ...props, options: undefined }, props.options ?? []), hint && h('small', {}, hint));
 
-export function bytes(n) {
-  if (n === null || n === undefined) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  let i = 0;
-  while (n >= 1000 && i < units.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i > 1 && n < 10 ? 1 : 0)} ${units[i]}`;
-}
 export function clock(seconds) {
   if (!seconds) return '';
   const s = Math.round(seconds);

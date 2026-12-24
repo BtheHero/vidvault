@@ -1,3 +1,4 @@
+import { createMeter } from './progress.js';
 import { randomId } from './util.js';
 
 /** Runs long tasks two at a time and keeps what the person needs to see about each. */
@@ -9,10 +10,21 @@ export function createQueue({ onChange = () => {}, onFinish = () => {} } = {}) {
   };
   async function run(job) {
     const controller = new AbortController();
-    Object.assign(job, { status: 'running', stage: 'Starting', progress: null, error: null, controller });
+    Object.assign(job, { status: 'running', stage: 'Starting', progress: null, error: null, controller, meter: createMeter() });
     onChange();
+    let told = 0;
+    // transfer: { loaded, total, estimated } in bytes
+    const onStage = (stage, progress = null, transfer = {}) => {
+      const same = stage === job.stage;
+      if (!same) job.meter = createMeter();
+      job.meter.update(transfer);
+      Object.assign(job, { stage, progress });
+      if (same && Date.now() - told < 250) return;
+      told = Date.now();
+      onChange();
+    };
     try {
-      job.video = await job.task({ signal: controller.signal, onStage: (stage, progress = null) => { Object.assign(job, { stage, progress }); onChange(); } });
+      job.video = await job.task({ signal: controller.signal, onStage });
       job.status = 'done';
     } catch (err) {
       Object.assign(job, controller.signal.aborted ? { status: 'cancelled' } : { status: 'error', error: err?.message || 'Something went wrong.' });
@@ -31,7 +43,7 @@ export function createQueue({ onChange = () => {}, onFinish = () => {} } = {}) {
       start();
       return job.id;
     },
-    list: () => jobs.map(({ task, controller, video, ...job }) => ({ ...job, videoId: video?.id ?? null })),
+    list: () => jobs.map(({ task, controller, video, meter, ...job }) => ({ ...job, transfer: job.status === 'running' ? meter.read() : null, videoId: video?.id ?? null, size: video?.size ?? null })),
     active: () => jobs.filter((j) => ['queued', 'running'].includes(j.status)).length,
     cancel(id) {
       const job = find(id);

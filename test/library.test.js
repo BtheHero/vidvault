@@ -7,6 +7,7 @@ import endpoints from '../docs/lib/endpoints.js';
 import { addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
 import { pieceReader } from '../docs/lib/player.js';
+import { createMeter, describeTransfer } from '../docs/lib/progress.js';
 import { createQueue } from '../docs/lib/queue.js';
 import { driverFor, testAccount } from '../docs/lib/storage/index.js';
 import { megaLogin } from '../docs/lib/storage/mega.js';
@@ -177,6 +178,30 @@ test('the queue runs two at a time, cancels and retries', async () => {
   queue.retry(bad);
   while (queue.active()) await new Promise((r) => setTimeout(r, 10));
   assert.equal(status(bad), 'done');
+});
+
+test('progress shows sizes, a steady speed and the time left', () => {
+  let time = 0;
+  const MB = 1024 * 1024;
+  const meter = createMeter(() => time);
+  meter.update({ loaded: 0, total: 500 * MB });
+  assert.equal(describeTransfer(meter.read()), '0 B of 500 MB');
+  for (let s = 1; s <= 20; s++) { time = s * 1000; meter.update({ loaded: s * 5 * MB, total: 500 * MB }); }
+  assert.equal(describeTransfer(meter.read()), '100 MB of 500 MB · 5.0 MB/s · 1 min 20 s left');
+  time += 8000; // nothing arrives any more
+  assert.ok(meter.read().speed < 3 * MB);
+  meter.update({ loaded: 50 * MB, total: 500 * MB }); // a piece is sent again
+  assert.equal(meter.read().left, null);
+  meter.update({ loaded: 10 * MB, total: 40 * MB, estimated: true });
+  assert.match(describeTransfer(meter.read()), /^10 MB of about 40 MB/);
+  assert.equal(describeTransfer({}), '');
+});
+
+test('says to reload the page when a link has expired', async () => {
+  const no = async () => new Response('', { status: 403 });
+  await assert.rejects(downloadFile(no, 'https://a.b/v.mp4', tools()), /HTTP 403.*Reload the page/);
+  const pieces = async (url, options) => (url.endsWith('.ts') ? new Response('', { status: 403 }) : fetch(url, options));
+  await assert.rejects(downloadStream(pieces, `${site.url}/master.m3u8`, tools()), /HTTP 403.*Reload the page/);
 });
 
 test('the extension carries the same shared code as the site (npm run sync)', () => {

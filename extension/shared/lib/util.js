@@ -14,12 +14,34 @@ export function randomId(length = 10) {
 export const base64url = (bytes) => btoa(Array.from(new Uint8Array(bytes), (b) => String.fromCharCode(b)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 export const fromBase64url = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 
-/** Fetch that retries dropped connections, rate limits and server errors. */
+/** Like fetch, but reports how much of the body has been sent, which fetch cannot do. */
+function send(url, { method, headers = {}, body, signal, onUpload }) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const stop = () => xhr.abort();
+    const end = (finish, value) => { signal?.removeEventListener('abort', stop); finish(value); };
+    xhr.open(method, url);
+    xhr.responseType = 'arraybuffer';
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (e) => onUpload(e.loaded);
+    xhr.onload = () => {
+      const received = new Headers(xhr.getAllResponseHeaders().trim().split(/[\r\n]+/).filter(Boolean).map((line) => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]));
+      end(resolve, new Response([204, 304].includes(xhr.status) ? null : xhr.response, { status: xhr.status, headers: received }));
+    };
+    xhr.onerror = () => end(reject, new TypeError('The connection was lost while uploading.'));
+    xhr.onabort = () => end(reject, signal?.reason ?? new Error('Cancelled'));
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', stop, { once: true });
+    xhr.send(body);
+  });
+}
+
+/** Fetch that retries dropped connections, rate limits and server errors. Pass onUpload to follow a large body. */
 export async function robustFetch(url, options = {}, { tries = 4 } = {}) {
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
-      res = await fetch(url, options);
+      res = await (options.onUpload && globalThis.XMLHttpRequest ? send : fetch)(url, options);
     } catch (err) {
       if (options.signal?.aborted || attempt >= tries) throw err;
     }

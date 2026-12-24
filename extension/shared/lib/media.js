@@ -15,23 +15,32 @@ export async function repackage(makeInput, { signal, onProgress = () => {} } = {
     signal?.throwIfAborted();
     const temp = await createTemp();
     const input = await makeInput();
+    // Counts what is written, which is as good as counting what was downloaded.
+    let written = 0;
+    const writer = temp.writable.getWriter();
+    const counted = new WritableStream({
+      write(chunk) { written = Math.max(written, chunk.position + chunk.data.length); return writer.write(chunk); },
+      close: () => writer.close(), abort: (reason) => writer.abort(reason),
+    });
     let conversion;
     const stop = () => conversion?.cancel();
     try {
       conversion = await Conversion.init({
-        input, output: new Output({ format, target: new StreamTarget(temp.writable) }), tracks: 'primary',
+        input, output: new Output({ format, target: new StreamTarget(counted) }), tracks: 'primary',
         copy: { mode: 'forced', shiftTolerance: Infinity }, showWarnings: false,
       });
       if (conversion.isValid && !conversion.discardedTracks.some((d) => ['video', 'audio'].includes(d.track.type))) {
         signal?.throwIfAborted();
         signal?.addEventListener('abort', stop, { once: true });
-        conversion.onProgress = onProgress;
+        conversion.onProgress = (p) => onProgress(p, written);
         await conversion.execute();
         return { temp, ext };
       }
       await conversion.cancel();
+      await writer.abort().catch(() => {});
       await temp.remove();
     } catch (err) {
+      await writer.abort().catch(() => {});
       await temp.remove();
       throw signal?.aborted ? signal.reason : err;
     } finally {

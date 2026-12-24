@@ -20,10 +20,10 @@ export function createS3({ endpoint, region, bucket, accessKeyId, secretAccessKe
     return (await aws.sign(url.href, { method, aws: { signQuery: true } })).url;
   }
 
-  async function call(method, key, { params, body, headers, signal, allow = [] } = {}) {
+  async function call(method, key, { params, body, headers, signal, onUpload, allow = [] } = {}) {
     let res;
     try {
-      res = await robustFetch(await sign(method, key, params), { method, body, headers, signal });
+      res = await robustFetch(await sign(method, key, params), { method, body, headers, signal, onUpload });
     } catch (err) {
       if (signal?.aborted) throw err;
       throw new Error('Could not reach the bucket. Check the endpoint, and that its CORS rules allow this site.');
@@ -58,7 +58,7 @@ export function createS3({ endpoint, region, bucket, accessKeyId, secretAccessKe
       const key = replace ?? folder + name;
       const headers = mime ? { 'Content-Type': mime } : {};
       if (blob.size <= PART) {
-        await call('PUT', key, { body: blob, headers, signal });
+        await call('PUT', key, { body: blob, headers, signal, onUpload: (sent) => onProgress(Math.min(1, sent / blob.size)) });
         onProgress(1);
         return key;
       }
@@ -67,7 +67,7 @@ export function createS3({ endpoint, region, bucket, accessKeyId, secretAccessKe
         const size = Math.max(PART, Math.ceil(blob.size / 9000)); // S3 allows 10,000 parts
         const parts = [];
         for (let offset = 0; offset < blob.size; offset += size) {
-          const res = await call('PUT', key, { params: { partNumber: String(parts.length + 1), uploadId }, body: blob.slice(offset, offset + size), signal });
+          const res = await call('PUT', key, { params: { partNumber: String(parts.length + 1), uploadId }, body: blob.slice(offset, offset + size), signal, onUpload: (sent) => onProgress(Math.min(1, (offset + sent) / blob.size)) });
           const etag = res.headers.get('etag');
           if (!etag) throw new Error('The bucket’s CORS rules must expose the ETag header.');
           parts.push(`<Part><PartNumber>${parts.length + 1}</PartNumber><ETag>${etag}</ETag></Part>`);

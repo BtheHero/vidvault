@@ -9,6 +9,7 @@ import { sleep } from './shared/lib/util.js';
  * Both ways below return { blob, type, cleanup }.
  */
 
+const refused = (what, status) => new Error(`The site refused the ${what} (HTTP ${status}).${[401, 403, 410].includes(status) ? ' Its link has probably expired. Reload the page, press play and save again.' : ''}`);
 const final = (message) => Object.assign(new Error(message), { final: true });
 /** A player's length tells its own file apart from adverts and other videos on the page. */
 const sameLength = (a, b) => !a || !b || Math.abs(a - b) <= 2 + b * 0.03;
@@ -25,7 +26,7 @@ export async function downloadFile(get, url, { signal, onStage, length }) {
     for (let failures = 0; ;) {
       try {
         const res = await get(url, { signal, headers: position ? { Range: `bytes=${position}-` } : {} });
-        if (!res.ok) throw final(`The site refused the download (HTTP ${res.status}).`);
+        if (!res.ok) throw final(refused('download', res.status).message);
         if (position && res.status !== 206) throw final('The connection dropped and the site does not allow continuing.');
         if (!position) {
           type = res.headers.get('content-type') ?? '';
@@ -39,7 +40,7 @@ export async function downloadFile(get, url, { signal, onStage, length }) {
           await writer.write({ type: 'write', data: value, position });
           position += value.length;
           failures = 0;
-          onStage('Downloading', total ? Math.min(1, position / total) : null);
+          onStage('Downloading', total ? Math.min(1, position / total) : null, { loaded: position, total });
         }
         if (!total || position >= total) break;
         throw new Error('The download ended early.');
@@ -63,13 +64,18 @@ export async function downloadFile(get, url, { signal, onStage, length }) {
 export async function downloadStream(get, url, { signal, onStage, length }) {
   onStage('Reading the stream');
   const res = await get(url, { signal });
-  if (!res.ok) throw new Error(`The site refused the stream (HTTP ${res.status}).`);
+  if (!res.ok) throw refused('stream', res.status);
   const text = await res.text();
   if (readManifest(text, url).drm) throw new Error('This video is protected with DRM.');
   const { CustomPathedSource, BufferSource, HLS_FORMATS, Input, MP4, UrlSource } = await mediabunny();
   const formats = [...new Set([...HLS_FORMATS, MP4])];
   const base = res.url || url;
-  const fetchFn = (input, init = {}) => get(typeof input === 'string' || input instanceof URL ? String(input) : input.url, { ...init, headers: new Headers(init.headers ?? input.headers) });
+  let refusedPiece = null;
+  const fetchFn = async (input, init = {}) => {
+    const answer = await get(typeof input === 'string' || input instanceof URL ? String(input) : input.url, { ...init, headers: new Headers(init.headers ?? input.headers) });
+    refusedPiece = answer.status >= 400 ? answer.status : null;
+    return answer;
+  };
   // Gives up on a piece after a few tries, so a dead stream fails with a message.
   const remote = (path) => new UrlSource(path, { fetchFn, getRetryDelay: (attempts) => (signal.aborted || attempts >= 4 ? null : 2 ** attempts) });
 
@@ -85,14 +91,17 @@ export async function downloadStream(get, url, { signal, onStage, length }) {
     makeInput = () => new Input({ formats, source: remote(base), formatOptions: { hls: { offsetTimestampsByDateTime: false } } });
   }
 
-  const probe = makeInput();
+  let made;
   try {
-    const video = await probe.getPrimaryVideoTrack();
-    if (!video) throw new Error('The stream has no picture.');
-    if (await video.isLive()) throw new Error('This is a live stream. Save it once it has ended.');
-    if (!sameLength(await video.getDurationFromMetadata(), length)) throw new Error(WRONG);
-  } finally { probe.dispose(); }
-  const made = await repackage(makeInput, { signal, onProgress: (p) => onStage('Downloading', p) });
-  if (!made) throw new Error('This stream uses a format that cannot be stored as one file.');
+    const probe = makeInput();
+    try {
+      const video = await probe.getPrimaryVideoTrack();
+      if (!video) throw new Error('The stream has no picture.');
+      if (await video.isLive()) throw new Error('This is a live stream. Save it once it has ended.');
+      if (!sameLength(await video.getDurationFromMetadata(), length)) throw new Error(WRONG);
+    } finally { probe.dispose(); }
+    made = await repackage(makeInput, { signal, onProgress: (p, written) => onStage('Downloading', p, { loaded: written, total: p > 0.03 ? Math.max(written, written / p) : null, estimated: true }) });
+    if (!made) throw new Error('This stream uses a format that cannot be stored as one file.');
+  } catch (err) { throw refusedPiece && !signal.aborted ? refused('stream', refusedPiece) : err; }
   return { blob: await made.temp.file(), type: `video/${made.ext}`, cleanup: () => made.temp.remove() };
 }

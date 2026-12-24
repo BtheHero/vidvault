@@ -102,7 +102,7 @@ export function createGdrive(config) {
       const session = start.headers.get('location');
       for (let offset = 0; ;) {
         const end = Math.min(offset + CHUNK, blob.size);
-        const res = await api(session, { method: 'PUT', headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${blob.size}` }, body: blob.slice(offset, end), signal }, [308]);
+        const res = await api(session, { method: 'PUT', headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${blob.size}` }, body: blob.slice(offset, end), signal, onUpload: (sent) => onProgress(Math.min(1, (offset + sent) / blob.size)) }, [308]);
         if (res.status !== 308) {
           onProgress(1);
           return (await res.json()).id;

@@ -108,7 +108,7 @@ export async function addVideo({ accounts, choice, blob, thumbnail, details, sig
     const stage = `Uploading to ${account.name}`;
     onStage(stage, 0);
     try {
-      return { ...video, copies: [await storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p) })] };
+      return { ...video, copies: [await storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) })] };
     } catch (err) {
       if (signal?.aborted) throw err;
       failure = new Error(`${account.name}: ${err.message}`);
@@ -120,7 +120,7 @@ export async function addVideo({ accounts, choice, blob, thumbnail, details, sig
 export async function copyVideo({ accounts, video, to, blob, thumbnail, signal, onStage = () => {} }) {
   const account = accounts.find((a) => a.id === to);
   const stage = `Uploading to ${account.name}`;
-  return storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p) });
+  return storeIn(account, video, blob, thumbnail, { signal, onProgress: (p) => onStage(stage, p, { loaded: p * blob.size, total: blob.size }) });
 }
 
 export async function removeCopy(accounts, video, copy) {

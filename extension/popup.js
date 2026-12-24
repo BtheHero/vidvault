@@ -1,9 +1,9 @@
-'use strict';
 /* globals browser */
+import { bytes, describeTransfer } from './shared/lib/progress.js';
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...children) => { const node = Object.assign(document.createElement(tag), props); node.append(...children.filter(Boolean)); return node; };
 const ask = async (message) => { const { value, error } = await browser.runtime.sendMessage(message); if (error) throw new Error(error); return value; };
-const size = (n) => (n ? (n > 1e9 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1024 ** 2))} MB`) : '');
 const clock = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '');
 const problem = (text) => { $('problem').textContent = text; $('problem').hidden = !text; };
 
@@ -48,6 +48,32 @@ function drawVideos(videos) {
     : [el('p', { className: 'soft', style: 'padding:.5rem 0', textContent: videos ? 'No player found yet. If there is one, press play and open this again.' : 'Firefox does not let extensions look at this page.' })]));
 }
 
+const rows = new Map(); // job id -> the parts that change while it runs
+function buildJob(j) {
+  const active = ['queued', 'running'].includes(j.status);
+  const bar = el('progress', { max: 1, hidden: j.status !== 'running' });
+  const text = el('div', { className: j.status === 'error' ? 'err' : 'soft num' });
+  const more = el('div', { className: 'soft num transfer' });
+  const node = el('div', { className: 'item' }, el('div', { className: 'grow' }, el('div', { className: 'clip', textContent: j.title }), bar, text, more),
+    j.status !== 'done' && el('button', { textContent: active ? 'Cancel' : 'Try again', onclick: () => ask({ type: active ? 'cancel' : 'retry', id: j.id }).then(refresh) }));
+  return { status: j.status, node, bar, text, more };
+}
+function drawJobs(jobs) {
+  let changed = jobs.length !== rows.size;
+  for (const id of rows.keys()) if (!jobs.some((j) => j.id === id)) { rows.delete(id); changed = true; }
+  for (const j of jobs) {
+    if (rows.get(j.id)?.status !== j.status) { rows.set(j.id, buildJob(j)); changed = true; }
+    const { bar, text, more } = rows.get(j.id);
+    if (j.progress == null) bar.removeAttribute('value'); else bar.value = j.progress;
+    text.textContent = {
+      queued: 'Waiting', running: j.stage + (j.progress != null ? ` ${Math.round(j.progress * 100)}%` : ''), done: ['Saved', bytes(j.size)].filter(Boolean).join(' · '), error: j.error, cancelled: 'Cancelled',
+    }[j.status];
+    more.textContent = describeTransfer(j.transfer ?? {});
+  }
+  // Rows stay in place while only numbers change, so buttons do not vanish under the pointer.
+  if (changed) $('jobs').replaceChildren(...jobs.map((j) => rows.get(j.id).node));
+}
+
 async function refresh() {
   const { items, jobs } = await ask({ type: 'state', tabId: tab.id });
   const key = JSON.stringify(items.map((i) => [i.url, i.drm]));
@@ -56,18 +82,11 @@ async function refresh() {
     $('files-section').hidden = !items.length;
     $('files').replaceChildren(...items.slice(0, 8).map((i) => el('div', { className: 'item' },
       el('div', { className: 'grow' }, el('div', { className: 'clip', title: i.url, textContent: new URL(i.url).pathname.split('/').filter(Boolean).at(-1) ?? i.url }),
-        el('div', { className: 'soft clip', textContent: [i.drm ? 'Protected with DRM' : i.kind === 'stream' ? 'Stream' : 'File', size(i.size), new URL(i.url).hostname].filter(Boolean).join(' · ') })),
+        el('div', { className: 'soft clip', textContent: [i.drm ? 'Protected with DRM' : i.kind === 'stream' ? 'Stream' : 'File', bytes(i.size), new URL(i.url).hostname].filter(Boolean).join(' · ') })),
       !i.drm && el('button', { textContent: 'Save', onclick: save({ item: i.url }) }))));
   }
   $('jobs-section').hidden = !jobs.length;
-  $('jobs').replaceChildren(...jobs.map((j) => {
-    const active = ['queued', 'running'].includes(j.status);
-    const bar = j.status === 'running' && el('progress', { max: 1 });
-    if (bar && j.progress != null) bar.value = j.progress;
-    return el('div', { className: 'item' }, el('div', { className: 'grow' }, el('div', { className: 'clip', textContent: j.title }), bar,
-      el('div', { className: j.status === 'error' ? 'err' : 'soft', textContent: { queued: 'Waiting', running: j.stage, done: 'Saved', error: j.error, cancelled: 'Cancelled' }[j.status] })),
-    j.status !== 'done' && el('button', { textContent: active ? 'Cancel' : 'Try again', onclick: () => ask({ type: active ? 'cancel' : 'retry', id: j.id }).then(refresh) }));
-  }));
+  drawJobs(jobs);
 }
 
 /** The gallery's address and connections, if this tab shows one. */

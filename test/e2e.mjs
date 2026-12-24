@@ -32,6 +32,7 @@ const pages = {
   '/framed': html('Framed player', '<iframe src="/inner"></iframe>'),
   '/inner': html('Inner', hls('split')),
   '/linked': html('Page behind a link', '<meta property="og:video" content="/clip.mkv">'),
+  '/crawl': html('Slow site', '<video src="/slow.mp4" preload="metadata" muted></video>'),
   '/empty': html('Nothing here', '<p>Text</p>'),
 };
 fs.copyFileSync(path.join(samples, 'clip.mp4'), path.join(samples, 'whole.mp4'));
@@ -42,6 +43,13 @@ const web = await listen((req, res) => {
   const { pathname } = new URL(req.url, 'http://x');
   if (pages[pathname]) { res.setHeader('Content-Type', 'text/html'); if (pathname === '/file') res.setHeader('Set-Cookie', 'member=yes; HttpOnly; Path=/'); return res.end(pages[pathname]); }
   if (pathname === '/hls.js') { res.setHeader('Content-Type', 'text/javascript'); return fs.createReadStream(path.join(repo, 'node_modules/hls.js/dist/hls.min.js')).pipe(res); }
+  if (pathname.startsWith('/slow')) { // about 400 KB a second
+    const data = fs.readFileSync(path.join(samples, 'clip.mp4'));
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': data.length });
+    let at = 0;
+    const timer = setInterval(() => { res.write(data.subarray(at, at += 40_000)); if (at >= data.length) { clearInterval(timer); res.end(); } }, 100);
+    return res.on('close', () => clearInterval(timer));
+  }
   if (pathname === '/members.webm') {
     if (!/member=yes/.test(req.headers.cookie ?? '') || !req.headers.referer?.startsWith(web.url) || req.headers['x-vidvault-request']) { res.writeHead(403); return res.end(); }
     return serveFile(req, res, path.join(samples, 'clip.webm'));
@@ -177,6 +185,18 @@ try {
         await withPopup(async () => { await pressSave(where); await saved({ title, ext, page }); });
       });
     }
+
+    await step('shows size, speed and time left while it works', async () => {
+      await driver.get(`${web.url}/crawl`);
+      await sleep(1000);
+      await withPopup(async () => {
+        await pressSave('#videos');
+        const line = () => driver.executeScript('return document.querySelector("#jobs .transfer")?.textContent');
+        await driver.wait(async () => /^[\d.]+ [KM]B of 1\.[45] MB · \d+ KB\/s · \d+ s left$/.test(await line()), 6000).catch(async () => { throw new Error(`saw: ${await line()}`); });
+        await shot('ext-progress');
+        await saved({ title: 'Slow site', page: '/crawl' });
+      });
+    });
 
     await step('a link sent from the gallery, to a page with an MKV in it', async () => {
       await driver.get(home);
