@@ -87,7 +87,21 @@ export async function fakeMega() {
   const [handle] = server.listeners('request');
   server.removeAllListeners('request');
   let latest = [];
+  // mega-mock confirms an upload before it has written it, so under load a file could be read back empty.
+  const writing = new Set();
+  const nodeFs = require('fs');
+  const createWriteStream = nodeFs.createWriteStream;
+  nodeFs.createWriteStream = (...args) => {
+    const stream = createWriteStream(...args);
+    if (String(args[0]).includes('temp_')) { writing.add(stream); stream.on('close', () => writing.delete(stream)); }
+    return stream;
+  };
   server.on('request', (req, res) => {
+    if (req.url.startsWith('/upload')) {
+      const answer = res.end.bind(res);
+      res.end = (...rest) => { Promise.all([...writing].map((stream) => new Promise((resolve) => { stream.on('close', resolve); }))).then(() => answer(...rest)); return res; };
+      return handle(req, res);
+    }
     if (req.url.startsWith('/sc')) {
       const answer = new URL(req.url, 'http://x').searchParams.get('sn') === 'old'
         ? { a: [...latest.flatMap((f) => [{ a: 't', t: { f: [f] } }]), ...(latest.length ? [{ a: 't', t: { f: [{ ...latest.at(-1), h: 'DELETED0' }] } }, { a: 'd', n: 'DELETED0' }] : [])], sn: 'new' }

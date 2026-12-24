@@ -84,7 +84,39 @@ main.narrow { max-width: 900px; margin: 0 auto; padding-top: 1.5rem; }
 
 .empty { max-width: 34rem; padding: 3.5rem 0; display: grid; gap: .9rem; }
 .watch { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 1.75rem; align-items: start; }
-.watch video { width: 100%; max-height: 74vh; background: #000; border-radius: 12px; display: block; }
+.player { position: relative; overflow: hidden; border-radius: 12px; background: #000; color: #fff; user-select: none; -webkit-user-select: none; }
+.player video { width: 100%; max-height: 74vh; display: block; }
+.player:fullscreen { display: grid; border-radius: 0; }
+.player:fullscreen video { height: 100vh; max-height: none; }
+.player.quiet:not(.paused) { cursor: none; }
+.player svg { width: 24px; height: 24px; fill: currentColor; display: block; }
+.player :focus-visible { outline-color: #fff; }
+.player .big { position: absolute; inset: 0; margin: auto; width: 68px; height: 68px; display: none; place-items: center; border: 0; border-radius: 50%; background: rgb(0 0 0 / .6); }
+.player .big svg { width: 38px; height: 38px; }
+.player.paused:not(.waiting) .big { display: grid; }
+.player.waiting::after { content: ''; position: absolute; inset: 0; margin: auto; width: 46px; height: 46px; border: 4px solid rgb(255 255 255 / .3); border-top-color: #fff; border-radius: 50%; animation: turn 1s linear infinite; pointer-events: none; }
+@keyframes turn { to { rotate: 1turn; } }
+.controls { position: absolute; inset: auto 0 0; padding: 2.5rem .75rem .4rem; background: linear-gradient(transparent, rgb(0 0 0 / .75)); transition: opacity .2s; pointer-events: none; }
+.controls > * { pointer-events: auto; }
+.player.quiet:not(.paused) .controls { opacity: 0; }
+.seek { position: relative; height: 22px; margin: 0 .25rem; cursor: pointer; touch-action: none; border-radius: 6px; }
+.seek .track { position: absolute; inset: 9px 0; border-radius: 2px; overflow: hidden; background: rgb(255 255 255 / .3); transition: inset .1s; }
+.seek:hover .track { inset: 8px 0; }
+.seek .track i { position: absolute; inset: 0; transform-origin: 0 0; }
+.seek .loaded { background: rgb(255 255 255 / .4); transform: scaleX(var(--loaded, 0)); }
+.seek .done { background: #ff7152; transform: scaleX(var(--at, 0)); }
+.seek .knob { position: absolute; top: 4px; left: calc(var(--at, 0) * 100%); width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; background: #ff7152; }
+.preview { position: absolute; width: max-content; bottom: calc(100% - 2.2rem); translate: -50% 0; display: grid; justify-items: center; gap: .3rem; pointer-events: none; }
+.preview .picture:not(:empty) { overflow: hidden; border: 2px solid #fff; border-radius: 8px; background: #000; }
+.preview canvas { display: block; transition: opacity .15s; }
+.preview .late canvas { opacity: .45; }
+.preview span { padding: .05rem .45rem; border-radius: 6px; background: rgb(0 0 0 / .8); font-size: .87rem; font-weight: 600; }
+.buttons { display: flex; align-items: center; gap: .3rem; font-size: .9rem; }
+.buttons button { display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 8px; background: none; }
+.buttons button:hover, .buttons select:hover { background: rgb(255 255 255 / .18); }
+.buttons input { width: 76px; min-height: 0; margin-right: .4rem; padding: 0; border: 0; background: none; accent-color: #fff; }
+.buttons select { min-height: 34px; padding: 0 .3rem; border: 0; background: transparent; }
+.buttons option { background: #1a1f1c; color: #fff; }
 .watch h1 { font-size: 1.5rem; overflow-wrap: anywhere; }
 .about { display: grid; gap: .9rem; padding-top: 1rem; }
 .about .text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 70ch; }
@@ -123,6 +155,7 @@ ol.steps { margin: 0; padding-left: 1.2rem; display: grid; gap: .35rem; }
 
 @media (max-width: 900px) {
   .watch { grid-template-columns: 1fr; }
+  .buttons input { display: none; }
   header.top { grid-template-columns: 1fr auto; gap: .7rem; }
   header.top > .btn { grid-column: 2; grid-row: 1; }
   header.top .search { grid-column: 1 / -1; grid-row: 2; }

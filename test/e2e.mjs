@@ -378,6 +378,24 @@ try {
           v.readyState ? go() : (v.onloadedmetadata = go);`, await open(title));
         assert.ok(played[0] > 4 && Math.round(played[1]) === 6 && played[2] === 640, String(played));
       });
+      await step(`shows frames along the progress bar: ${title}`, async () => {
+        const seek = await driver.findElement(By.css('.seek'));
+        const { width } = await seek.getRect();
+        const pictures = [];
+        for (const part of [0.1, 0.9]) {
+          await driver.actions().move({ origin: seek, x: Math.round(width * (part - 0.5)), y: 0 }).perform();
+          pictures.push(await driver.wait(() => driver.executeScript(`const c = document.querySelector('.preview:not([hidden]) .picture:not(.late) canvas');
+            return c && [document.querySelector('.preview span').textContent, c.width, c.height, c.toDataURL()]`), 8000, 'no picture'));
+        }
+        const [[early, w, h, a], [late, , , b]] = pictures;
+        assert.deepEqual([early, late, w, h], ['0:00', '0:05', 208, 117]);
+        assert.notEqual(a, b, 'the same picture everywhere');
+        assert.ok(await driver.executeScript(`const [p, box] = ['.preview', '.player'].map((q) => document.querySelector(q).getBoundingClientRect());
+          return p.width > 200 && p.left >= box.left && p.right <= box.right`), 'the picture is cut off');
+        await shot(`frames-${title.slice(0, 6).trim()}`);
+        await driver.actions().move({ origin: seek, x: Math.round(width * -0.25), y: 0 }).click().perform();
+        await driver.wait(() => driver.executeScript("const t = document.querySelector('.player video').currentTime; return t > 1.2 && t < 3"), 5000, 'the click did not move the video');
+      });
     }
 
     await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {

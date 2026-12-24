@@ -1,5 +1,7 @@
 import { act, ago, bytes, clock, confirmDialog, dialog, field, h, toast } from './ui.js';
 import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogle, importAccounts, library, loadLibrary, quota, redirectUri } from './store.js';
+import { withControls } from './controls.js';
+import { createFrames } from './frames.js';
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';
 import { makeThumbnail, prepare } from './lib/media.js';
 import { playable } from './lib/player.js';
@@ -160,23 +162,27 @@ async function videoPage(holder, id) {
   const side = h('div', { className: 'side' });
   const note = h('p', { className: 'soft', role: 'status', hidden: true });
   const say = (text) => { note.textContent = text; note.hidden = !text; };
-  const player = h('video', { controls: true, autoplay: true, playsInline: true });
-  holder.append(h('div', { className: 'watch' }, h('div', {}, player, h('div', { className: 'about' }, note, about)), side));
+  const player = h('video', { autoplay: true, playsInline: true });
+  const stop = new AbortController();
+  let frames = null;
+  holder.append(h('div', { className: 'watch' }, h('div', {}, withControls(player, { frames: () => frames, length: video.duration, signal: stop.signal }), h('div', { className: 'about' }, note, about)), side));
   thumbUrl(library.accounts, video).then((src) => { if (src) player.poster = src; });
 
   // Try each copy until one plays, and carry on from the same moment.
-  const stop = new AbortController();
   let release = () => {};
-  leave = () => { stop.abort(); player.removeAttribute('src'); player.load(); release(); };
+  leave = () => { stop.abort(); player.removeAttribute('src'); player.load(); release(); frames?.close(); };
   let reason = null;
   async function play(copies, at = 0) {
     const [copy, ...rest] = copies;
     release();
+    frames?.close();
+    frames = null;
     if (stop.signal.aborted) return;
     if (!copy) { say(`This video could not be played${reason ? `: ${reason.message}` : ' in this browser. You can still download it.'}`); return; }
     const account = library.accounts.find((a) => a.id === copy.accountId);
     player.onerror = () => play(rest, player.currentTime || at);
     player.onplaying = () => say('');
+    frames = createFrames(account, copy, video);
     try {
       const file = await playable(account, copy, video, { onError: (err) => { reason = err; } });
       if (file) { release = file.close; player.src = file.src; } else {
