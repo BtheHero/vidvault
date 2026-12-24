@@ -1,18 +1,15 @@
 /*
- * Drives a real Firefox with the extension installed against a real VidVault.
- * Needs Firefox, geckodriver, ffmpeg and yt-dlp. Set FIREFOX_BIN and GECKODRIVER if they are not on PATH,
- * and SHOTS=<folder> to keep screenshots. Pass "extension" or "gallery" to run one half.
+ * Drives a real Firefox with the extension installed against the real site, with local stand-ins for the clouds.
+ * Needs Firefox, geckodriver and ffmpeg. Set FIREFOX_BIN and GECKODRIVER if they are not on PATH, and
+ * SHOTS=<folder> to keep screenshots. Pass "extension" or "gallery" to run one half.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { Builder, By, until } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
-import { fakeGoogle, fakeMega, listen, makeSamples, serveFile, startApp, tmp } from './helpers.js';
+import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
 const UUID = '7b0c5f0e-6a53-4e0d-9d1b-0c6f3f6d1a11';
 const EXT = `moz-extension://${UUID}`;
 const shots = process.env.SHOTS;
@@ -21,52 +18,59 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const samples = tmp('samples');
 makeSamples(samples);
-execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', 'clip.mp4', '-c:v', 'libvpx', '-b:v', '1M', '-deadline', 'realtime', '-c:a', 'libopus', 'clip.webm'], { cwd: samples });
-
 const html = (title, body) => `<!doctype html><meta charset=utf-8><title>${title}</title><style>body{margin:40px;font-family:sans-serif}video,iframe{width:640px;height:360px;background:#222;border:0}</style><h1>${title}</h1>${body}`;
-const hls = '<video id=v controls muted></video><script src="/hls.js"></script><script>const p=new Hls();p.loadSource("/master.m3u8");p.attachMedia(v)</script>';
+const hls = (name) => `<video id=v controls muted></video><script src="/hls.js"></script><script>const p=new Hls();p.loadSource("/${name}.m3u8");p.attachMedia(v)</script>`;
+const loads = (name) => `<script>fetch("/${name}").then(r=>r.text())</script>`;
 const pages = {
   '/file': html('(3) Plain file', '<video src="/members.webm" controls muted></video>'),
-  '/hls': html('Streaming player', hls),
+  '/hls': html('Streaming player', hls('master')),
+  '/locked': html('Encrypted pieces', hls('locked')),
+  '/dash1': html('Dash timeline', loads('timeline.mpd')),
+  '/dash2': html('Dash numbers', loads('numbers.mpd')),
+  '/dash3': html('Dash files', loads('files.mpd')),
   '/memory': html('Built in memory', '<video id=v controls muted></video><script>fetch("/clip.webm").then(r=>r.blob()).then(b=>{v.src=URL.createObjectURL(b)})</script>'),
-  '/framed': html('Framed player', `<iframe src="/inner"></iframe>`),
-  '/inner': html('Inner', hls),
+  '/framed': html('Framed player', '<iframe src="/inner"></iframe>'),
+  '/inner': html('Inner', hls('split')),
+  '/linked': html('Page behind a link', '<meta property="og:video" content="/clip.mkv">'),
+  '/empty': html('Nothing here', '<p>Text</p>'),
 };
+fs.copyFileSync(path.join(samples, 'clip.mp4'), path.join(samples, 'whole.mp4'));
+fs.writeFileSync(path.join(samples, 'files.mpd'), `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT6S"><Period><AdaptationSet mimeType="video/mp4">
+  <Representation id="v" bandwidth="2000000" width="640" height="360" codecs="avc1.64001e,mp4a.40.2"><BaseURL>whole.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>`);
 // "members.webm" needs both the login cookie and the right Referer, like many real sites.
-const site = await listen((req, res) => {
+const web = await listen((req, res) => {
   const { pathname } = new URL(req.url, 'http://x');
   if (pages[pathname]) { res.setHeader('Content-Type', 'text/html'); if (pathname === '/file') res.setHeader('Set-Cookie', 'member=yes; HttpOnly; Path=/'); return res.end(pages[pathname]); }
-  if (pathname === '/hls.js') { res.setHeader('Content-Type', 'text/javascript'); return fs.createReadStream(path.join(here, '../node_modules/hls.js/dist/hls.min.js')).pipe(res); }
+  if (pathname === '/hls.js') { res.setHeader('Content-Type', 'text/javascript'); return fs.createReadStream(path.join(repo, 'node_modules/hls.js/dist/hls.min.js')).pipe(res); }
   if (pathname === '/members.webm') {
-    if (!/member=yes/.test(req.headers.cookie ?? '') || !req.headers.referer?.startsWith(site.url)) { res.writeHead(403); return res.end(); }
+    if (!/member=yes/.test(req.headers.cookie ?? '') || !req.headers.referer?.startsWith(web.url) || req.headers['x-vidvault-request']) { res.writeHead(403); return res.end(); }
     return serveFile(req, res, path.join(samples, 'clip.webm'));
   }
   return serveFile(req, res, path.join(samples, path.basename(pathname)));
 });
-const vv = await startApp();
-const key = (await vv.call('POST', '/api/tokens', { name: 'Firefox' })).data.token;
 
+const [mega, google, s3] = await Promise.all([fakeMega(), fakeGoogle(), fakeS3()]);
+const endpoints = { ...google.endpoints, mega: `${mega.url}/` };
+const site = await serveSite(endpoints);
+const home = `${site.url}/vidvault/`;
+const extension = path.join(tmp('extension'), 'extension');
+fs.cpSync(path.join(repo, 'extension'), extension, { recursive: true });
+fs.writeFileSync(path.join(extension, 'shared/lib/endpoints.js'), `export default ${JSON.stringify(endpoints)}`);
+
+const downloads = tmp('downloads');
 const options = new firefox.Options().addArguments('-headless', '--width=1280', '--height=860')
   .setPreference('extensions.webextensions.uuids', JSON.stringify({ 'save-to-vidvault@vidvault.local': UUID }))
   .setPreference('network.proxy.type', 0)
+  .setPreference('browser.download.folderList', 2).setPreference('browser.download.dir', downloads)
   .setPreference('layout.css.prefers-color-scheme.content-override', process.env.DARK ? 0 : 1);
 if (process.env.FIREFOX_BIN) options.setBinary(process.env.FIREFOX_BIN);
 const driver = await new Builder().forBrowser('firefox').setFirefoxOptions(options)
   .setFirefoxService(new firefox.ServiceBuilder(process.env.GECKODRIVER).addArguments('--allow-system-access')).build();
+await driver.manage().setTimeouts({ script: 20_000 });
 const shot = async (name) => { if (shots) try { fs.writeFileSync(path.join(shots, `${name}${process.env.DARK ? '-dark' : ''}.png`), await driver.takeScreenshot(), 'base64'); } catch { /* some windows cannot be captured */ } };
-
-/** Waits until one more job than before exists and has finished. */
-async function saved(before) {
-  for (let i = 0; i < 150; i++, await sleep(200)) {
-    const jobs = (await vv.call('GET', '/api/jobs')).data;
-    if (jobs.length > before && !['queued', 'running'].includes(jobs[0].status)) {
-      assert.equal(jobs[0].status, 'done', jobs[0].error);
-      return (await vv.call('GET', `/api/videos/${jobs[0].videoId}`)).data;
-    }
-  }
-  throw new Error('timed out waiting for the save');
-}
-const jobCount = async () => (await vv.call('GET', '/api/jobs')).data.length;
+const button = (text) => driver.wait(until.elementLocated(By.xpath(`//button[normalize-space()='${text}'][not(ancestor::*[@hidden])]`)), 8000);
+const fill = async (values) => { for (const [name, value] of Object.entries(values)) { const el = await driver.findElement(By.css(`dialog [name=${name}]`)); await el.clear(); await el.sendKeys(value); } };
+const text = (words) => driver.wait(until.elementLocated(By.xpath(`//*[contains(text(),${JSON.stringify(words)})]`)), 12_000);
 
 let failures = 0;
 async function step(name, fn) {
@@ -81,165 +85,243 @@ async function withPopup(fn) {
   await driver.get(`${EXT}/options.html`);
   const id = await driver.executeAsyncScript('const done = arguments[1]; browser.tabs.query({}).then((t) => done(t.find((x) => x.url === arguments[0]).id))', url);
   await driver.get(`${EXT}/popup.html?tab=${id}`);
-  await driver.wait(until.elementIsVisible(driver.findElement(By.id('ready'))), 5000);
-  await sleep(500);
+  await sleep(700);
   try { return await fn(); } finally { await driver.close(); await driver.switchTo().window(main); }
 }
+const inExtension = (code, ...args) => driver.executeAsyncScript(`const done = arguments[arguments.length - 1]; browser.runtime.sendMessage(${code}).then(done)`, ...args);
+
+/** Waits for the newest job to finish, then looks at what really arrived in the bucket. Runs inside the popup. */
+async function saved({ title, ext = 'mp4', page }) {
+  for (let i = 0; ; i++, await sleep(200)) {
+    const [job] = (await inExtension("{ type: 'state', tabId: 0 }")).value.jobs;
+    if (i > 100) throw new Error(`timed out: ${JSON.stringify(job)}`);
+    if (!job || ['queued', 'running'].includes(job.status)) continue;
+    assert.equal(job.status, 'done', job.error);
+    assert.equal(job.title, title);
+    const index = JSON.parse(s3.objects.get('vidvault/vidvault-index.json').data);
+    const entry = index.videos[job.videoId];
+    assert.equal(entry.title, title);
+    if (page) assert.equal(entry.pageUrl, web.url + page);
+    assert.deepEqual([entry.width, entry.height, Math.round(entry.duration)], [640, 360, 6]);
+    const file = [...s3.objects].find(([key]) => key.includes(`[${job.videoId}].${ext}`));
+    assert.ok(file?.[1].data.length > 100_000, 'the file is missing or small');
+    assert.ok(s3.objects.get(`vidvault/[${job.videoId}].jpg`)?.data.length > 1000, 'no thumbnail');
+    return entry;
+  }
+}
+const pressSave = async (where = '#videos') => (await driver.findElement(By.xpath(`//*[@id='${where.slice(1)}']//button[text()='Save']`))).click();
+
+const connectBucket = async () => {
+  await driver.get(`${home}#/storage`);
+  await (await driver.wait(until.elementLocated(By.xpath("//b[text()='S3-compatible']")), 5000)).click();
+  await fill({ endpoint: s3.url, bucket: 'films', accessKeyId: 'good-key', secretAccessKey: 'wrong' });
+  await (await button('Connect bucket')).click();
+  await text('refused these keys');
+  await fill({ secretAccessKey: 'good-secret' });
+  await (await button('Connect bucket')).click();
+  await driver.wait(until.elementLocated(By.xpath("//div[@class='account']//b[text()='My bucket']")), 8000);
+};
 
 try {
   if (only !== 'gallery') {
-  await driver.installAddon(path.join(here, '../extension'), true);
-  await sleep(1000);
-  const [first] = await driver.getAllWindowHandles();
-  for (const h of (await driver.getAllWindowHandles()).slice(1)) { await driver.switchTo().window(h); await driver.close(); }
-  await driver.switchTo().window(first);
-
-  await step('connects from the settings page, and explains a wrong key', async () => {
-    await driver.get(`${EXT}/options.html`);
-    await driver.findElement(By.id('server')).sendKeys(`${vv.base}/`);
-    await driver.findElement(By.id('key')).sendKeys('vv_wrong');
-    await driver.findElement(By.css('button.main')).click();
-    await driver.wait(until.elementTextContains(driver.findElement(By.id('status')), 'not valid'), 5000);
-    await driver.findElement(By.id('key')).clear();
-    await driver.findElement(By.id('key')).sendKeys(key);
-    await driver.findElement(By.css('button.main')).click();
-    await driver.wait(until.elementTextContains(driver.findElement(By.id('status')), 'Connected'), 5000);
-    await shot('ext-options');
-  });
-
-  await step('button on a player saves a stream', async () => {
-    await driver.get(`${site.url}/hls`);
-    await sleep(1500);
-    const before = await jobCount();
-    const box = await driver.findElement(By.css('video')).getRect();
-    const at = (x, y) => driver.actions({ async: true }).move({ x: Math.round(box.x + x), y: Math.round(box.y + y) });
-    await at(300, 180).perform();
-    await at(310, 190).pause(300).perform();
-    await shot('ext-button');
-    await at(60, 28).click().perform();
-    const video = await saved(before);
-    assert.equal(video.title, 'Streaming player');
-    assert.equal(Math.round(video.duration), 6);
-    assert.equal(video.pageUrl, `${site.url}/hls`);
-  });
-
-  await step('popup lists the master playlist only, and saves it', async () => {
-    const before = await jobCount();
-    await withPopup(async () => {
-      const files = await driver.findElements(By.css('#files .item .clip:first-child'));
-      const names = await Promise.all(files.map((f) => f.getText()));
-      assert.deepEqual(names, ['master.m3u8']);
-      await shot('ext-popup');
-      await driver.findElement(By.xpath("//*[@id='files']//button[text()='Save']")).click();
-      await saved(before);
-    });
-  });
-
-  await step('members-only file: refused without login, saved with it', async () => {
-    await driver.get(`${site.url}/file`);
+    await driver.installAddon(extension, true);
     await sleep(1000);
-    let before = await jobCount();
-    await withPopup(async () => {
-      await driver.findElement(By.xpath("//*[@id='files']//button[text()='Save']")).click();
-      await assert.rejects(saved(before), /HTTP 403/);
-      before = await jobCount();
-    });
-    // The permission prompt for login data is browser UI, so set the choice directly.
-    await driver.executeScript('0');
-    await withPopup(async () => {
-      await driver.executeAsyncScript("browser.storage.local.set({ useLogin: true }).then(arguments[0])");
-      await driver.navigate().refresh();
-      await sleep(1000);
-      await driver.findElement(By.css('#videos button.main')).click();
-      const video = await saved(before);
-      assert.equal(video.title, 'Plain file');
-      await driver.executeAsyncScript("browser.storage.local.set({ useLogin: false }).then(arguments[0])");
-    });
-  });
+    const [first] = await driver.getAllWindowHandles();
+    for (const h of (await driver.getAllWindowHandles()).slice(1)) { await driver.switchTo().window(h); await driver.close(); }
+    await driver.switchTo().window(first);
 
-  await step('members-only file sent through the browser', async () => {
-    const before = await jobCount();
-    await withPopup(async () => {
-      await driver.findElement(By.xpath("//*[@id='files']//button[text()='Send']")).click();
-      assert.equal((await saved(before)).title, 'Plain file');
+    await step('connects to the gallery from its button, and only when asked', async () => {
+      await driver.get(`${web.url}/empty`);
+      await withPopup(async () => { assert.ok(await driver.findElement(By.id('lost')).isDisplayed()); });
+      await connectBucket();
+      assert.equal(await driver.findElement(By.css('html')).getAttribute('data-vidvault-extension'), null);
+      await withPopup(async () => {
+        await shot('ext-connect');
+        await driver.findElement(By.id('connect')).click();
+        await driver.wait(until.elementIsVisible(driver.findElement(By.id('ready'))), 5000);
+      });
+      await driver.get(`${home}#/extension`);
+      await text('The extension is connected to this gallery');
     });
-  });
 
-  await step('video that only exists in the page\'s memory', async () => {
-    await driver.get(`${site.url}/memory`);
-    await sleep(1000);
-    const before = await jobCount();
-    await withPopup(async () => {
-      await driver.findElement(By.css('#videos button.main')).click();
-      const video = await saved(before);
-      assert.equal(video.title, 'Built in memory');
+    await step('button on a player saves a stream', async () => {
+      await driver.get(`${web.url}/hls`);
+      await sleep(1500);
+      const box = await driver.findElement(By.css('video')).getRect();
+      const at = (x, y) => driver.actions({ async: true }).move({ x: Math.round(box.x + x), y: Math.round(box.y + y) });
+      await at(300, 180).perform();
+      await at(310, 190).pause(300).perform();
+      await shot('ext-button');
+      await at(60, 28).click().perform();
+      await withPopup(() => saved({ title: 'Streaming player', page: '/hls' }));
     });
-  });
 
-  await step('player inside a frame', async () => {
-    await driver.get(`${site.url}/framed`);
-    await sleep(1500);
-    const before = await jobCount();
-    await withPopup(async () => {
-      await driver.findElement(By.css('#videos button.main')).click();
-      const video = await saved(before);
-      assert.equal(video.title, 'Framed player');
-      assert.equal(Math.round(video.duration), 6);
+    await step('popup lists the master playlist only, and saves it', async () => {
+      await withPopup(async () => {
+        const files = await driver.findElements(By.css('#files .item .clip:first-child'));
+        assert.deepEqual(await Promise.all(files.map((f) => f.getText())), ['master.m3u8']);
+        await pressSave('#files');
+        await saved({ title: 'Streaming player' });
+        await sleep(1200);
+        await shot('ext-popup');
+      });
     });
-  });
+
+    for (const [page, title, where, ext] of [
+      ['/file', 'Plain file', '#videos', 'webm'], ['/locked', 'Encrypted pieces', '#videos'], ['/framed', 'Framed player', '#videos'], ['/memory', 'Built in memory', '#videos', 'webm'],
+      ['/dash1', 'Dash timeline', '#files'], ['/dash2', 'Dash numbers', '#files'], ['/dash3', 'Dash files', '#files'],
+    ]) {
+      await step(`saves: ${title}`, async () => {
+        await driver.get(web.url + page);
+        await sleep(1500);
+        await withPopup(async () => { await pressSave(where); await saved({ title, ext, page }); });
+      });
+    }
+
+    await step('a link sent from the gallery, to a page with an MKV in it', async () => {
+      await driver.get(home);
+      await (await button('Add video')).click();
+      await fill({ url: `${web.url}/linked` });
+      await shot('add');
+      await (await button('Save video')).click();
+      await text('Sent to the extension');
+      await withPopup(() => saved({ title: 'linked', page: '/linked' }));
+      // The open gallery hears about it without a reload.
+      await driver.wait(until.elementLocated(By.xpath("//h3[text()='linked']")), 8000);
+    });
+
+    await step('changing storage on the site reaches the extension, and other sites cannot do that', async () => {
+      await driver.get(`${home}#/storage`);
+      await (await button('Edit')).click();
+      await fill({ name: 'Renamed bucket' });
+      await (await button('Save changes')).click();
+      await sleep(500);
+      const names = () => withPopup(async () => (await inExtension("{ type: 'state', tabId: 0 }")).value.accounts.map((a) => a.name));
+      assert.deepEqual(await names(), ['Renamed bucket']);
+      await driver.get(`${web.url}/empty`);
+      await driver.executeScript('localStorage.setItem("vidvault.accounts", "[]"); dispatchEvent(new Event("vidvault:accounts"))');
+      await sleep(300);
+      assert.deepEqual(await names(), ['Renamed bucket']);
+    });
   }
 
   if (only !== 'extension') {
-  const clouds = await Promise.all([fakeMega(), fakeGoogle()]);
-  Object.assign(process.env, { MEGA_GATEWAY: `${clouds[0].url}/`, GOOGLE_API_URL: clouds[1].url, GOOGLE_TOKEN_URL: `${clouds[1].url}/token` });
-  await vv.call('POST', '/api/accounts/mega', { name: 'MEGA', email: 'mock@test', password: 'mock' });
-  const { url } = (await vv.call('POST', '/api/accounts/gdrive', { name: 'Google Drive', clientId: 'c', clientSecret: 'shh' })).data;
-  await vv.call('GET', `/api/oauth/gdrive/callback?code=c&state=${new URL(url).searchParams.get('state')}`);
-  const accounts = (await vv.call('GET', '/api/accounts')).data;
-  const titles = ['Built in memory', 'Harbour at dawn, long take', 'Workshop: joining two boards without screws', 'Clip', 'Street concert', 'A very long title that keeps going well past two lines on a card to show how it gets cut off at the end'];
-  const jobs = await Promise.all(titles.map((title, i) => vv.call('POST', '/api/import', { title, pageUrl: `${site.url}/hls`, accountId: accounts[i % 3].id, tags: i % 2 ? ['travel'] : ['how-to'], candidates: [{ mode: 'direct', url: `${site.url}/clip.webm` }] })));
-  for (const job of jobs) assert.equal((await vv.finish(job.data)).status, 'done');
+    await step('connects a bucket, MEGA and Google Drive', async () => {
+      await driver.get(home);
+      await text('Your videos, in your own cloud storage');
+      await shot('welcome');
+      await connectBucket();
+      await (await driver.findElement(By.xpath("//div[@class='services']//b[text()='MEGA']"))).click();
+      await fill({ email: 'mock@test', password: 'mock' });
+      await (await button('Connect MEGA')).click();
+      await driver.wait(until.elementLocated(By.xpath("//div[@class='account']//b[text()='MEGA']")), 8000);
+      await sleep(300);
+      await (await driver.findElement(By.xpath("//div[@class='services']//b[text()='Google Drive']"))).click();
+      await fill({ clientId: 'c', clientSecret: 'shh' });
+      await shot('connect-google');
+      await (await button('Continue to Google')).click();
+      await text('Google Drive connected.');
+      assert.equal(await driver.getCurrentUrl(), `${home}#/storage`);
+      await sleep(800);
+      await shot('storage');
+    });
 
-  await step('gallery site: sign in, play, seek, edit, search, delete', async () => {
-    await driver.get(vv.base);
-    await driver.wait(until.elementLocated(By.name('password')), 5000).sendKeys('test-pass');
-    await driver.findElement(By.css('button.main')).click();
-    await driver.wait(until.elementLocated(By.css('.card')), 5000);
-    await sleep(600);
-    await shot('gallery');
-    await driver.manage().window().setRect({ width: 460, height: 860 });
-    await sleep(300);
-    assert.ok(await driver.executeScript('return document.documentElement.scrollWidth <= innerWidth'), 'page scrolls sideways on a phone');
-    await shot('gallery-narrow');
-    await driver.manage().window().setRect({ width: 1280, height: 860 });
-    await driver.findElement(By.xpath("//a[contains(@class,'card')][.//h3[text()='Built in memory']]")).click();
-    const player = await driver.wait(until.elementLocated(By.css('.watch video')), 5000);
-    const played = await driver.executeAsyncScript(`const [v, done] = arguments; v.muted = true;
-      const go = () => { v.currentTime = 4; v.onseeked = () => { v.play(); setTimeout(() => done([v.currentTime, v.duration, v.videoWidth]), 800); }; };
-      v.readyState ? go() : (v.onloadedmetadata = go); v.onerror = () => done('error ' + v.error.message);`, player);
-    assert.ok(played[0] > 4 && Math.round(played[1]) === 6 && played[2] === 640, String(played));
-    await driver.findElement(By.xpath("//button[text()='Edit details']")).click();
-    const title = await driver.findElement(By.css('dialog [name=title]'));
-    await title.clear(); await title.sendKeys('Renamed');
-    const tags = await driver.findElement(By.css('dialog [name=tags]'));
-    await tags.clear(); await tags.sendKeys('Demo, clips');
-    await driver.findElement(By.xpath("//button[text()='Save details']")).click();
-    await driver.wait(until.elementLocated(By.xpath("//h1[text()='Renamed']")), 5000);
-    await shot('video');
-    await driver.findElement(By.css('.search')).sendKeys('demo');
-    await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === 1, 5000);
-    await driver.findElement(By.css('.card')).click();
-    await driver.wait(until.elementLocated(By.xpath("//button[text()='Delete']")), 5000).click();
-    await driver.findElement(By.xpath("//button[text()='Delete video']")).click();
-    await driver.wait(until.elementLocated(By.xpath("//h1[text()='Nothing matches']")), 5000);
-    for (const p of ['activity', 'storage', 'extension']) { await driver.get(`${vv.base}/#/${p}`); await sleep(500); await shot(p); }
-  });
-  for (const c of clouds) c.close();
+    await step('uploads files to each', async () => {
+      const list = [['Harbour at dawn, long take', 'mp4', 'My bucket'], ['Workshop, joining two boards without screws', 'webm', 'MEGA'], ['Street concert', 'mkv', 'Google Drive'],
+        ['A very long title that keeps going well past two lines on a card to show how it gets cut off at the end', 'mp4', 'Automatic (most free space)']];
+      for (const [name, ext, where] of list) {
+        const file = path.join(samples, `${name}.${ext}`);
+        fs.copyFileSync(path.join(samples, `clip.${ext}`), file);
+        await (await button('Add video')).click();
+        await driver.findElement(By.css('dialog input[type=file]')).sendKeys(file);
+        await driver.findElement(By.xpath(`//dialog//option[text()='${where}']`)).click();
+        await (await button('Save video')).click();
+        await driver.wait(until.elementLocated(By.xpath(`//a[text()='${name}']`)), 20_000);
+      }
+      await shot('activity');
+      await driver.get(home);
+      await driver.wait(async () => (await driver.findElements(By.css('.card img[src^=blob]'))).length === 4, 10_000);
+      await sleep(400);
+      await shot('gallery');
+      await driver.manage().window().setRect({ width: 460, height: 860 });
+      await sleep(300);
+      assert.ok(await driver.executeScript('return document.documentElement.scrollWidth <= innerWidth'), 'page scrolls sideways on a phone');
+      await shot('gallery-narrow');
+      await driver.manage().window().setRect({ width: 1280, height: 860 });
+    });
+
+    const open = async (title) => { await driver.get(home); await (await driver.wait(until.elementLocated(By.xpath(`//a[contains(@class,'card')][.//h3[text()='${title}']]`)), 8000)).click(); return driver.wait(until.elementLocated(By.css('.watch video')), 5000); };
+    for (const title of ['Harbour at dawn, long take', 'Workshop, joining two boards without screws', 'Street concert']) {
+      await step(`plays and seeks: ${title}`, async () => {
+        const played = await driver.executeAsyncScript(`const [v, done] = arguments; v.muted = true;
+          const go = () => { v.currentTime = 4; v.onseeked = () => { v.play(); setTimeout(() => done([v.currentTime, v.duration, v.videoWidth]), 800); }; };
+          v.readyState ? go() : (v.onloadedmetadata = go);`, await open(title));
+        assert.ok(played[0] > 4 && Math.round(played[1]) === 6 && played[2] === 640, String(played));
+      });
+    }
+
+    await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {
+      await open('Street concert');
+      await (await button('Edit details')).click();
+      await fill({ title: 'Renamed', tags: 'Demo, clips' });
+      await (await button('Save details')).click();
+      await driver.wait(until.elementLocated(By.xpath("//h1[text()='Renamed']")), 8000);
+      await (await button('Copy or move')).click();
+      await driver.findElement(By.xpath("//dialog//option[text()='MEGA']")).click();
+      await (await button('Start copying')).click();
+      await driver.wait(async () => (await driver.findElements(By.css('.side section:first-child .line'))).length === 2, 15_000);
+      await sleep(300);
+      await shot('video');
+      // Lose the first copy behind the site's back: playback must move to the other one.
+      for (const [id, f] of google.files) if (f.name?.includes('Street concert')) f.data = Buffer.alloc(0), google.files.set(id, f);
+      const player = await open('Renamed');
+      await driver.wait(() => driver.executeScript('return arguments[0].videoWidth', player), 15_000);
+      await (await button('Download')).click();
+      await driver.wait(() => fs.readdirSync(downloads).some((f) => f === 'Renamed.mp4' && fs.statSync(path.join(downloads, f)).size > 1e6), 15_000);
+      await driver.findElement(By.css('.search')).sendKeys('demo');
+      await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === 1, 5000);
+      await driver.findElement(By.css('.card')).click();
+      await (await button('Delete')).click();
+      await (await button('Delete video')).click();
+      await text('Nothing matches');
+      assert.ok(![...google.files.values()].some((f) => f.name?.includes('Street concert')), 'still on Drive');
+    });
+
+    await step('moves to another device with a transfer code', async () => {
+      await driver.get(`${home}#/storage`);
+      await (await button('Use on another device')).click();
+      await fill({ passphrase: 'correct horse battery' });
+      await (await button('Create code')).click();
+      const code = await (await driver.wait(until.elementLocated(By.id('transfer-code')), 10_000)).getText();
+      assert.ok(!code.includes('good-secret'));
+      await driver.executeScript('localStorage.clear()');
+      await driver.navigate().refresh();
+      await driver.get(home);
+      await driver.navigate().refresh();
+      await (await button('I have a transfer code')).click();
+      await fill({ code, passphrase: 'wrong' });
+      await (await button('Connect')).click();
+      await text('not right');
+      await fill({ passphrase: 'correct horse battery' });
+      await (await button('Connect')).click();
+      await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === 3, 10_000);
+      await driver.get(`${home}#/extension`);
+      await sleep(300);
+      await shot('extension');
+    });
+
+    await step('storage that is down is reported, and its videos stay listed', async () => {
+      s3.close();
+      await driver.get(home);
+      await driver.navigate().refresh();
+      await text('could not be reached');
+      assert.equal((await driver.findElements(By.css('.card'))).length, 3);
+      await shot('down');
+    });
   }
 } finally {
   await driver.quit();
-  await vv.app.close();
-  site.close();
+  for (const c of [web, site, mega, google, s3]) c.close();
 }
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

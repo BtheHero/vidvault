@@ -1,0 +1,107 @@
+import { Storage } from '../../vendor/megajs.js';
+import endpoints from '../endpoints.js';
+
+const FOLDER = 'VidVault';
+const options = () => ({ keepalive: false, gateway: endpoints.mega });
+
+/** Signs in once and returns a reusable session, so neither password nor 2FA code is stored. */
+export async function megaLogin({ email, password, code }) {
+  const storage = new Storage({ ...options(), email, password, autoload: false, ...(code ? { secondFactorCode: code } : {}) });
+  try {
+    await storage.ready;
+  } catch (err) {
+    if (/ENOENT|EARGS|\(-9\)|\(-2\)/.test(err.message)) throw new Error('MEGA did not accept that email and password.');
+    if (/EMFAREQUIRED|\(-26\)/.test(err.message)) throw new Error('This MEGA account uses two-factor authentication. Enter the 6-digit code.');
+    throw new Error(`MEGA sign-in failed: ${err.message}`);
+  }
+  const { key, sid, name, user } = storage.toJSON();
+  return { email, key, sid, name, user };
+}
+
+export function createMega(config) {
+  let session = null;
+
+  function connect(fresh = false) {
+    if (fresh) session = null;
+    session ??= (async () => {
+      const storage = Storage.fromJSON({ ...config, options: { ...options(), email: config.email } });
+      await storage.ready;
+      await storage.reload(true);
+      storage.status = 'ready'; // megajs leaves restored sessions marked as closed
+      return storage;
+    })().catch((err) => {
+      session = null;
+      throw /ESID|\(-15\)/.test(err.message) ? new Error('The MEGA session has ended. Reconnect this account.') : err;
+    });
+    return session;
+  }
+  const folderOf = (storage) => storage.root.children?.find((f) => f.directory && f.name === FOLDER);
+  async function find(id) {
+    const file = (await connect()).files[id] ?? (await connect(true)).files[id];
+    if (!file) throw Object.assign(new Error('The file is no longer in this MEGA account.'), { status: 404 });
+    return file;
+  }
+
+  return {
+    async quota() {
+      const info = await (await connect()).getAccountInfo();
+      return { total: info.spaceTotal, free: Math.max(0, info.spaceTotal - info.spaceUsed) };
+    },
+    async list() {
+      const files = folderOf(await connect(true))?.children ?? [];
+      return files.filter((f) => !f.directory).map((f) => ({ id: f.nodeId, name: f.name ?? '', size: f.size }));
+    },
+    async put(name, blob, { onProgress = () => {}, signal, replace } = {}) {
+      const storage = await connect();
+      const folder = folderOf(storage) ?? (await storage.mkdir(FOLDER));
+      const upload = folder.upload({ name, size: blob.size });
+      upload.complete.catch(() => {}); // reported through the race below
+      upload.on('progress', (p) => onProgress(p.bytesUploaded / blob.size));
+      const failed = new Promise((_, reject) => {
+        upload.on('error', reject);
+        upload.complete.catch(reject);
+        signal?.addEventListener('abort', () => { reject(signal.reason); upload.destroy(); }, { once: true });
+      });
+      failed.catch(() => {});
+      const send = async () => {
+        const reader = blob.stream().getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await new Promise((resolve) => { upload.write(value, resolve); });
+        }
+        upload.end();
+        return (await upload.complete).nodeId;
+      };
+      const id = await Promise.race([send(), failed]);
+      onProgress(1);
+      // MEGA cannot overwrite, so the old version goes once the new one is safe.
+      if (replace) await (await find(replace)).delete(true).catch(() => {});
+      return id;
+    },
+    async read(id, { start = 0, end, signal } = {}) {
+      const file = await find(id);
+      const last = end ?? file.size - 1;
+      const wanted = last - start + 1;
+      if (wanted <= 0) return new Uint8Array();
+      const out = new Uint8Array(wanted);
+      let at = 0;
+      // megajs treats end=0 as "to the end of the file", so ask for a little more and trim.
+      const stream = file.download({ start, end: Math.max(last, 1), maxConnections: 1 });
+      await new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => { stream.destroy(); reject(signal.reason); }, { once: true });
+        stream.on('data', (chunk) => {
+          const part = chunk.subarray(0, wanted - at);
+          out.set(part, at);
+          at += part.length;
+        });
+        stream.on('error', reject);
+        stream.on('end', () => (at === wanted ? resolve() : reject(new Error('MEGA ended the download early.'))));
+      });
+      return out;
+    },
+    async remove(id) {
+      try { await (await find(id)).delete(true); } catch (err) { if (err.status !== 404) throw err; }
+    },
+  };
+}

@@ -1,106 +1,92 @@
 # VidVault
 
-A private video gallery you run yourself, with a Firefox extension that saves videos from the pages you visit.
-The files are kept in your own cloud accounts: Google Drive, MEGA, any S3-compatible bucket (Cloudflare R2, Backblaze B2, Wasabi, AWS, MinIO) or the server's disk.
+A private video gallery that runs on GitHub Pages, and a Firefox extension that saves videos from the sites you visit to it.
+There is no server. Videos are kept in your own Google Drive, MEGA or S3-compatible storage (Cloudflare R2, Backblaze B2, Wasabi, AWS), and your browser talks to them directly.
 
-## Start the server
+## Set up
 
-With Docker:
+### 1. Put the site online
 
-```bash
-cp .env.example .env
-```
+In this repository on GitHub, open **Settings > Pages**. Under **Build and deployment** choose **Deploy from a branch**, then branch `main` and folder `/docs`, and press **Save**. After a minute the site is at `https://<your name>.github.io/<repository>/`.
 
-Set `APP_PASSWORD` in `.env`, then:
+On a free GitHub account, Pages needs the repository to be public. The code holds no passwords or keys. Anyone can open the site, but it shows them an empty gallery: your connections exist only in your own browser.
 
-```bash
-docker compose up -d --build
-```
+### 2. Connect storage
 
-Without Docker you need Node.js 22.13 or newer, `ffmpeg` and `yt-dlp` (`pip install "yt-dlp[default]"`):
+Open **Storage** on the site.
 
-```bash
-npm ci --omit=dev
-```
+| Service | You need |
+| --- | --- |
+| MEGA | Email and password, plus a two-factor code if you use one. The password is not stored, only the session. The quickest to start with. |
+| Google Drive | A free Google registration for your site. The dialog lists the steps. VidVault only sees files it created. |
+| S3-compatible | A private bucket, a key limited to it, and a CORS rule that the dialog gives you to paste. |
 
-```bash
-APP_PASSWORD=choose-one npm start
-```
+### 3. Install the extension
 
-Open http://localhost:8080 and sign in.
+Regular Firefox only keeps extensions signed by Mozilla. Signing is free and does not list the extension publicly.
 
-Sites change often. If saving from a big site stops working, update yt-dlp first: `docker compose build --no-cache --pull`, or `pip install -U "yt-dlp[default]"`.
+1. Make a zip of the *contents* of the `extension` folder, or run `npm run ext:build`, which puts one in `dist/`.
+2. Sign in at https://addons.mozilla.org/developers/, choose **Submit a New Add-on**, then **On your own**, and upload the zip.
+3. Download the signed `.xpi` file and open it in Firefox.
 
-## Install the Firefox extension
+To try it without signing, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and pick `extension/manifest.json`. Firefox removes it when it closes.
 
-**To try it:** open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and pick `extension/manifest.json`. Firefox removes it when it closes.
+If Mozilla says the add-on ID is taken, change `browser_specific_settings.gecko.id` in `extension/manifest.json`. Raise `version` each time you upload again.
 
-**To keep it:** regular Firefox only keeps extensions signed by Mozilla. Signing is free and does not list the extension publicly.
+### 4. Connect the extension
 
-1. Create API credentials at https://addons.mozilla.org/developers/addon/api/key/
-2. Run:
-
-   ```bash
-   WEB_EXT_API_KEY=user:… WEB_EXT_API_SECRET=… npm run ext:sign
-   ```
-3. Open the `.xpi` file from `dist/` in Firefox.
-
-If Mozilla says the add-on ID is taken, change `browser_specific_settings.gecko.id` in `extension/manifest.json`. Raise `version` each time you sign again.
-
-**Connect it:** in VidVault, open **Extension** and create a key. Paste the address and key into the extension's settings.
+Open your VidVault site, press the extension's toolbar button and choose **Connect to this gallery**.
 
 ## Save videos
 
 - Point at a player and press **Save to VidVault**.
-- Or open the toolbar button. It lists the players and the video files the page loaded, and lets you choose the storage.
+- Or press the toolbar button. It lists the players and the video files the page loaded, and lets you choose the storage.
 - Or right-click a video, a link or the page.
-- Or paste a link or drop files into the gallery with **Add video**.
+- Or press **Add video** on the site to upload files, or to paste a link when the extension is connected.
 
-If a video needs an account, turn on **Use my login for this site**. The site's cookies go to your VidVault, are stored encrypted, and are erased when the download succeeds or you clear the entry under Activity.
-If a site still refuses, press **Send**: Firefox downloads the file itself and passes it on.
+Firefox downloads the video with your own connection and login, then uploads it. **Keep Firefox open until it finishes.** Closing it loses what was in progress.
 
 ### What cannot be saved
 
-- Videos protected with DRM: Netflix, Disney+, Prime Video, Spotify and similar. VidVault does not try to get around it.
-- Live streams are recorded only from when you press Save until they end.
+- YouTube, and other sites that hand their player scrambled fragments instead of a file or a standard stream.
+- Videos protected with DRM: Netflix, Disney+, Prime Video and similar. VidVault does not try to get around it.
+- Live streams that have not ended.
+
+Videos are stored as they are, without conversion. A few unusual formats may not play in every browser, but can still be downloaded.
 
 Save only what you have the right to keep. Many sites restrict downloading in their terms.
 
-## Connect storage
+## Watch on your phone or another computer
 
-Open **Storage** in the gallery.
+On the site, open **Storage** and choose **Use on another device**. It makes a code locked with a passphrase. Open the site on the other device, choose **I have a transfer code**, and enter both.
 
-| Service | You need |
-| --- | --- |
-| Google Drive | A free Google Cloud OAuth client. The dialog has the steps and the redirect address. VidVault only sees files it created. |
-| MEGA | Email and password, plus a two-factor code if you use one. The password is not stored, only the session. |
-| S3-compatible | Endpoint, bucket and access keys. |
+## Good to know
 
-Google accepts `http://localhost` as the redirect address, but any other address must be `https` with a real domain.
-
-New videos go to the cloud account with the most free space, and to the next one if an upload fails. A video can have copies in several accounts, and playback uses whichever answers.
-
-## Reach it from other devices
-
-Put an HTTPS reverse proxy such as Caddy in front, set `PUBLIC_URL=https://your.domain` and `TRUST_PROXY=1`. Do not expose the plain HTTP port to the internet.
-
-## Back up
-
-Everything except the videos is in the data folder (`./data`, or the `vidvault` Docker volume). `vidvault.db` is the catalogue and `secret.key` decrypts the storage credentials, so keep both, and keep them private.
+- **Your keys** are kept in the browser's storage for the site, and in the extension. Anyone who can use your browser profile can open the gallery. All GitHub Pages sites under one account share that storage, so do not publish untrusted code in your other repositories.
+- **To cut off a lost device**, change your MEGA password, remove the app at https://myaccount.google.com/connections, or delete the bucket's key. Then reconnect.
+- **In your cloud drive** there is a `VidVault` folder with the videos under readable names, thumbnails, and `vidvault-index.json`, which holds titles, tags and favourites. If the index is lost, the videos still appear, named after their files. Keep the code in square brackets if you rename a file.
+- **Editing on two devices in the same few seconds** can lose one of the edits. Videos are never lost this way.
+- **MEGA limits** how much free accounts may download per day, and that includes watching.
 
 ## How it works
 
 ```
-Firefox extension ──► server ──► yt-dlp / direct download ──► ffmpeg ──► storage driver ──► Drive, MEGA, S3, disk
-Browser ◄── gallery ◄── server ◄── byte ranges ◄───────────────────────── storage driver
+Firefox extension: download, join streams into one file ──► Drive, MEGA, S3
+Site: list, details, thumbnails ◄──► Drive, MEGA, S3
+Player ◄── service worker ◄── page: fetches and decrypts the part being watched ◄── Drive, MEGA
 ```
 
-- `server/downloader.js` tries each way of getting a video, best first.
-- `server/media.js` repackages files so browsers can play and seek in them. It converts only when it must.
-- `server/storage/` has one file per service. To add one, write the five functions described in `index.js`.
-- `extension/detect.js` decides what counts as a video. `background.js` watches requests, `content.js` adds the button.
+- `docs/` is the site. `docs/lib/storage/` has one file per service, and `index.js` there describes how to add one.
+- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable.
+- `extension/detect.js` decides what counts as a video, `download.js` fetches it, `dash.js` handles DASH streams.
+- `extension/shared/` is a copy of `docs/lib` and `docs/vendor`. Run `npm run sync` after changing those.
+- `docs/vendor/` holds [megajs](https://github.com/qgustavor/mega) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0) and [aws4fetch](https://github.com/mhart/aws4fetch) (MIT), unmodified. `npm run vendor` refreshes them from `node_modules`.
 
 ## Tests
+
+```bash
+npm ci
+```
 
 ```bash
 npm test
@@ -110,4 +96,6 @@ npm test
 npm run test:e2e
 ```
 
-The second drives a real Firefox and needs `geckodriver`. Cloud services are replaced by local stand-ins in both.
+They need `ffmpeg` to make sample videos. The last one drives a real Firefox and needs `geckodriver`. Cloud services are replaced by local stand-ins.
+
+The first version of VidVault, with its own server and yt-dlp, is in the history at commit `cf04205`.

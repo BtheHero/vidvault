@@ -1,27 +1,20 @@
-'use strict';
-/* globals browser, classify, readManifest, visibleItems, planCandidates, cleanTitle */
+/* globals browser */
+import { classify, cleanTitle, findInPage, planCandidates, readManifest, visibleItems } from './detect.js';
+import { downloadFile, downloadStream } from './download.js';
+import { addVideo } from './shared/lib/library.js';
+import { prepare } from './shared/lib/media.js';
+import { createQueue } from './shared/lib/queue.js';
+import { sweepTemp } from './shared/lib/temp.js';
+import { randomId } from './shared/lib/util.js';
 
-const CHUNK = 8 * 1024 * 1024;
 const SELF = browser.runtime.getURL('');
+const MARK = 'x-vidvault-request';
 const tabs = new Map(); // tab id -> { page, items: Map<url, item> }
-const jobs = new Map(); // job id -> { title, tabId, status, error, stage, progress }
 
-/* ---------- settings and server ---------- */
-
-const settings = async () => ({ server: '', key: '', accountId: 'auto', useLogin: false, showButton: true, ...(await browser.storage.local.get()) });
-
-async function server(path, options = {}) {
-  const { server: base, key } = await settings();
-  if (!base || !key) throw new Error('Connect the extension to your VidVault first.');
-  let res;
-  try {
-    res = await fetch(base + path, { ...options, credentials: 'omit', headers: { ...options.headers, Authorization: `Bearer ${key}` } });
-  } catch { throw new Error(`Could not reach VidVault at ${base}.`); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `VidVault answered with an error (${res.status}).`);
-  return data;
-}
-const post = (path, body) => server(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+// site: address of the connected gallery. accounts: its storage connections, copied from there.
+const settings = async () => ({ site: '', accounts: [], choice: 'auto', showButton: true, ...(await browser.storage.local.get()) });
+const publicAccounts = (accounts) => accounts.map(({ id, name }) => ({ id, name }));
+sweepTemp(0); // nothing survives a restart of Firefox
 
 /* ---------- noticing videos as pages load them ---------- */
 
@@ -36,12 +29,14 @@ function updateBadge(tabId) {
 }
 browser.browserAction.setBadgeBackgroundColor({ color: '#c8391f' });
 
-const referers = new Map(); // request id -> Referer the page sent
+const TYPES = ['media', 'xmlhttprequest', 'object', 'other', 'main_frame', 'sub_frame'];
+const REPLAY = ['referer', 'origin', 'cookie', 'authorization'];
+const sent = new Map(); // request id -> the headers a site may check before handing out a video
 browser.webRequest.onSendHeaders.addListener((d) => {
   if (d.tabId < 0) return;
-  referers.set(d.requestId, d.requestHeaders.find((x) => x.name.toLowerCase() === 'referer')?.value);
-}, { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'object', 'other', 'main_frame', 'sub_frame'] }, ['requestHeaders']);
-for (const event of ['onCompleted', 'onErrorOccurred']) browser.webRequest[event].addListener((d) => { referers.delete(d.requestId); }, { urls: ['<all_urls>'] });
+  sent.set(d.requestId, Object.fromEntries(d.requestHeaders.map((x) => [x.name.toLowerCase(), x.value]).filter(([name]) => REPLAY.includes(name))));
+}, { urls: ['<all_urls>'], types: TYPES }, ['requestHeaders']);
+for (const event of ['onCompleted', 'onErrorOccurred']) browser.webRequest[event].addListener((d) => { sent.delete(d.requestId); }, { urls: ['<all_urls>'] });
 
 browser.webRequest.onBeforeRequest.addListener((d) => {
   tabs.set(d.tabId, { page: d.url, items: new Map() });
@@ -55,19 +50,21 @@ browser.webRequest.onResponseStarted.addListener((d) => {
   if (!found) return;
   const { items } = tabState(d.tabId);
   if (items.has(d.url)) return;
-  const item = { ...found, url: d.url, referer: referers.get(d.requestId) ?? d.documentUrl ?? null, frameUrl: d.documentUrl ?? null, at: Date.now(), variants: [], drm: false };
+  const headers = sent.get(d.requestId) ?? {};
+  const item = { ...found, url: d.url, headers, referer: headers.referer ?? d.documentUrl ?? null, frameUrl: d.documentUrl ?? null, at: Date.now(), variants: [], drm: false };
   items.set(d.url, item);
   if (items.size > 60) items.delete(items.keys().next().value);
   updateBadge(d.tabId);
-  if (item.kind === 'stream') inspect(item, d.tabId);
-}, { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'object', 'other', 'main_frame', 'sub_frame'] }, ['responseHeaders']);
+  if (item.kind === 'stream') look(item, d.tabId);
+}, { urls: ['<all_urls>'], types: TYPES }, ['responseHeaders']);
 
-async function inspect(item, tabId) {
+async function look(item, tabId) {
+  const { get, done } = asPage(item);
   try {
-    const res = await fetchAsPage(item.url, item.referer);
+    const res = await get(item.url);
     if (res.ok) Object.assign(item, readManifest((await res.text()).slice(0, 2_000_000), item.url));
     updateBadge(tabId);
-  } catch { /* the server can still try it */ }
+  } catch { /* saving will say what is wrong */ } finally { done(); }
 }
 
 // Sites that swap videos without loading a new page: forget what belonged to the previous one.
@@ -82,127 +79,147 @@ browser.tabs.onRemoved.addListener((tabId) => tabs.delete(tabId));
 
 /* ---------- requests made on behalf of a page ---------- */
 
-const pretend = new Map(); // url -> Referer to send
+const pretend = new Map(); // mark -> { origin, headers, referer }
+
+/** Returns a fetch that looks like the page's own. The page's login is only repeated to the server it was meant for. */
+function asPage({ url, headers = {}, referer }) {
+  const mark = randomId(20);
+  pretend.set(mark, { origin: new URL(url).origin, headers, referer });
+  const get = (address, options = {}) => {
+    const all = new Headers(options.headers);
+    all.set(MARK, mark);
+    return fetch(address, { ...options, headers: all, credentials: 'include', cache: 'no-store' });
+  };
+  return { get, done: () => pretend.delete(mark) };
+}
 browser.webRequest.onBeforeSendHeaders.addListener((d) => {
-  if (!d.originUrl?.startsWith(SELF) || !pretend.has(d.url)) return {};
-  const headers = d.requestHeaders.filter((x) => !['referer', 'origin'].includes(x.name.toLowerCase()));
-  headers.push({ name: 'Referer', value: pretend.get(d.url) });
-  return { requestHeaders: headers };
+  if (!d.originUrl?.startsWith(SELF)) return {};
+  const mark = d.requestHeaders.find((x) => x.name.toLowerCase() === MARK)?.value;
+  if (!mark) return {};
+  const { origin, headers, referer } = pretend.get(mark) ?? { headers: {} };
+  const replace = { origin: headers.origin, referer: headers.referer ?? referer };
+  if (new URL(d.url).origin === origin) for (const name of ['cookie', 'authorization']) if (headers[name]) replace[name] = headers[name];
+  const requestHeaders = d.requestHeaders.filter((x) => ![MARK, 'origin', 'referer'].includes(x.name.toLowerCase()) && !(x.name.toLowerCase() in replace));
+  for (const [name, value] of Object.entries(replace)) if (value) requestHeaders.push({ name, value });
+  return { requestHeaders };
 }, { urls: ['<all_urls>'], types: ['xmlhttprequest'] }, ['blocking', 'requestHeaders']);
-
-async function fetchAsPage(url, referer) {
-  if (referer) pretend.set(url, referer);
-  try { return await fetch(url, { credentials: 'include', cache: 'no-store' }); } finally { pretend.delete(url); }
-}
-
-async function siteCookies(urls, storeId) {
-  const seen = new Map();
-  for (const url of new Set(urls)) {
-    for (const c of await browser.cookies.getAll({ url, storeId, firstPartyDomain: null, partitionKey: {} })) {
-      seen.set([c.domain, c.path, c.name].join('|'), {
-        name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly, hostOnly: c.hostOnly, expirationDate: c.expirationDate ?? null,
-      });
-    }
-  }
-  return [...seen.values()].slice(0, 1000);
-}
 
 /* ---------- saving ---------- */
 
-/** target: { video } a player, { item } a detected file, { link } an address, or {} for the page. */
-async function save(tab, target, { useLogin } = {}) {
-  const prefs = await settings();
-  const items = [...tabState(tab.id).items.values()];
-  let candidates;
-  let pageUrl = tab.url;
-  if (target.item) candidates = [{ mode: target.item.kind, url: target.item.url, ...(target.item.referer ? { referer: target.item.referer } : {}) }];
-  else if (target.link) { candidates = [{ mode: 'auto', url: target.link, referer: tab.url }]; pageUrl = target.link; }
-  else candidates = planCandidates({ pageUrl: tab.url, video: target.video ?? null, items });
-  if (!/^https?:/.test(pageUrl) || !candidates.length) throw new Error('This page cannot be saved.');
-  const job = await post('/api/import', {
-    candidates, pageUrl, pageTitle: target.link ? '' : cleanTitle(tab.title), accountId: prefs.accountId, userAgent: navigator.userAgent,
-    ...((useLogin ?? prefs.useLogin) ? { cookies: await siteCookies([pageUrl, ...candidates.map((c) => c.url)], tab.cookieStoreId) } : {}),
-  });
-  return follow(job.id, cleanTitle(tab.title) || pageUrl, tab.id);
-}
+const notify = (title, message) => browser.notifications.create({ type: 'basic', iconUrl: 'icons/icon.svg', title, message });
+const queue = createQueue({
+  onFinish(job) {
+    if (job.status === 'error') { notify('Could not save the video', `${job.title}: ${job.error}`); return; }
+    notify('Saved to VidVault', job.title);
+    tellGallery();
+  },
+});
 
-async function sendPiece(id, offset, piece) {
-  for (let attempt = 0; ; attempt++) {
-    try { return (await server(`/api/uploads/${id}?offset=${offset}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: piece })).size; }
-    catch (err) { if (attempt >= 4) throw err; await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt)); }
+async function tellGallery() {
+  const { site } = await settings();
+  for (const tab of await browser.tabs.query({})) {
+    if (tab.url?.startsWith(site)) browser.tabs.executeScript(tab.id, { code: 'dispatchEvent(new Event("vidvault:changed"))' }).catch(() => {});
   }
 }
 
-/** Downloads with this browser's own connection and login, then passes the file on piece by piece. */
-async function relay(tab, { stream, total }) {
-  const { accountId } = await settings();
-  const { id } = await post('/api/uploads', {});
-  const local = `browser-${id}`;
-  const title = cleanTitle(tab.title) || 'Untitled video';
-  jobs.set(local, { title, tabId: tab.id, status: 'running', stage: 'Sending from this browser', progress: total ? 0 : null });
-  (async () => {
-    const reader = stream.getReader();
-    let parts = [];
-    let held = 0;
-    let offset = 0;
-    const flush = async () => {
-      offset = await sendPiece(id, offset, new Blob(parts));
-      parts = []; held = 0;
-      if (total) jobs.get(local).progress = Math.min(1, offset / total);
-    };
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value);
-      if ((held += value.length) >= CHUNK) await flush();
-    }
-    if (held) await flush();
-    const job = await post(`/api/uploads/${id}/complete`, { title, pageUrl: tab.url, accountId });
-    jobs.delete(local);
-    follow(job.id, title, tab.id);
-  })().catch((err) => { Object.assign(jobs.get(local), { status: 'error', error: err.message }); notify('Could not save the video', `${title}: ${err.message}`); });
-  return local;
-}
-
-async function saveViaBrowser(tab, item) {
-  const res = await fetchAsPage(item.url, item.referer);
-  if (!res.ok) throw new Error(`The site refused the download (HTTP ${res.status}).`);
-  return relay(tab, { stream: res.body, total: Number(res.headers.get('content-length')) || item.size });
-}
-
-const notify = (title, message) => browser.notifications.create({ type: 'basic', iconUrl: 'icons/icon.svg', title, message });
-
-function follow(id, title, tabId) {
-  jobs.set(id, { title, tabId, status: 'queued', stage: 'Waiting', progress: null });
-  const check = async () => {
+async function start({ title, pageUrl, choice, fetchVideo }) {
+  const prefs = await settings();
+  if (!prefs.accounts.length) throw new Error('Connect the extension to your gallery first. Open your VidVault site and press this extension’s button.');
+  return queue.add(title, 'save', async (tools) => {
+    const file = await fetchVideo(tools);
+    let ready;
     try {
-      const job = await server(`/api/jobs/${id}`);
-      Object.assign(jobs.get(id), { title: job.title.startsWith('http') ? title : job.title, status: job.status, stage: job.stage, progress: job.progress, error: job.error, videoId: job.videoId });
-      if (job.status === 'done') return notify('Saved to VidVault', job.title);
-      if (job.status === 'error') return notify('Could not save the video', `${job.title}: ${job.error}`);
-      if (job.status === 'cancelled') return undefined;
-    } catch { /* server restarting or offline, keep trying */ }
-    return setTimeout(check, 1500);
-  };
-  setTimeout(check, 700);
-  while (jobs.size > 30) jobs.delete(jobs.keys().next().value);
-  return id;
+      ready = await prepare(file.blob, { name: file.name, type: file.type, ...tools });
+      const { accounts } = await settings();
+      return await addVideo({
+        accounts, choice: choice ?? prefs.choice, blob: ready.blob, thumbnail: ready.thumbnail, signal: tools.signal, onStage: tools.onStage,
+        details: { ...ready.details, ext: ready.ext, title, pageUrl },
+      });
+    } finally {
+      await ready?.cleanup();
+      await file.cleanup?.();
+    }
+  });
 }
 
-/* ---------- messages from the popup and pages ---------- */
+async function fetchCandidate(item, tools) {
+  const { get, done } = asPage(item);
+  try {
+    const file = await (item.kind === 'stream' ? downloadStream : downloadFile)(get, item.url, { ...tools, length: item.length });
+    return { ...file, name: new URL(item.url).pathname };
+  } finally { done(); }
+}
 
+/** Tries each candidate in turn. The first one's problem is the one worth reporting. */
+async function fetchFirst(candidates, tools) {
+  let failure;
+  for (const item of candidates) {
+    try { return await fetchCandidate(item, tools); } catch (err) { if (tools.signal.aborted) throw err; failure ??= err; }
+  }
+  throw failure;
+}
+
+async function fetchLink(link, referer, tools) {
+  tools.onStage('Opening the link');
+  const { get, done } = asPage({ url: link, referer });
+  let candidates;
+  try {
+    const direct = classify({ url: link, type: 'media' });
+    if (direct) candidates = [{ ...direct, url: link, referer }];
+    else {
+      const stop = new AbortController();
+      const res = await get(link, { signal: stop.signal });
+      if (!res.ok) throw new Error(`The site answered with an error (HTTP ${res.status}).`);
+      const type = res.headers.get('content-type') ?? '';
+      const kind = classify({ url: res.url || link, type: 'media', contentType: type })?.kind;
+      if (kind) { stop.abort(); candidates = [{ kind, url: link, referer }]; } else candidates = /html/i.test(type) ? findInPage(await res.text(), res.url || link) : [];
+    }
+  } finally { done(); }
+  if (!candidates.length) throw new Error('No video was found at that link. Open the page, press play, and save it from there.');
+  return fetchFirst(candidates, tools);
+}
+
+/** target: { video } a player, { item } the address of a detected file, or {} for whatever the page loaded. */
+async function save(tab, target) {
+  const { items } = tabState(tab.id);
+  const chosen = target.item && items.get(target.item);
+  const candidates = chosen ? [chosen] : planCandidates({ video: target.video ?? null, items: [...items.values()] });
+  if (!candidates.length) {
+    if (/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(new URL(target.video?.frameUrl ?? tab.url).hostname)) throw new Error('YouTube videos cannot be saved with this extension.');
+    throw new Error('No video file was found on this page. Press play and try again. Some sites build their videos in a way that cannot be saved.');
+  }
+  return start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, fetchVideo: (tools) => fetchFirst(candidates, tools) });
+}
+
+const saveBlob = (tab, blob) => start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, fetchVideo: async () => ({ blob, type: blob.type, name: '' }) });
+const saveLink = (link, { referer, choice } = {}) => {
+  const url = new URL(link);
+  if (!/^https?:$/.test(url.protocol)) throw new Error('Only web links can be saved.');
+  const name = decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) ?? '').replace(/\.\w{2,5}$/, '');
+  return start({ title: name || url.hostname, pageUrl: url.href, choice, fetchVideo: (tools) => fetchLink(url.href, referer, tools) });
+};
+
+/* ---------- messages from the popup, pages and the gallery ---------- */
+
+const fromGallery = async (sender) => { const { site } = await settings(); return Boolean(site && sender.frameId === 0 && sender.url?.startsWith(site)); };
 const handlers = {
   async state({ tabId }) {
-    const items = visibleItems([...tabState(tabId).items.values()]);
-    return { items, jobs: [...jobs].map(([id, j]) => ({ id, ...j })).reverse().slice(0, 5) };
+    const { site, accounts, choice } = await settings();
+    const items = visibleItems([...tabState(tabId).items.values()]).map(({ headers, ...item }) => item);
+    return { site, accounts: publicAccounts(accounts), choice, items, jobs: queue.list().slice(0, 6) };
   },
-  ping: () => server('/api/ping'),
-  async save({ tabId, target, useLogin }) { return save(await browser.tabs.get(tabId), target, { useLogin }); },
-  async relay({ tabId, item }) { return saveViaBrowser(await browser.tabs.get(tabId), item); },
+  async save({ tabId, target }) { return save(await browser.tabs.get(tabId), target); },
+  cancel: ({ id }) => queue.cancel(id),
+  retry: ({ id }) => queue.retry(id),
+  clear: () => queue.clear(),
   // From the button on a player. A blob is sent along when the page holds the whole file in memory.
-  savePlayer: ({ video, blob }, sender) => (blob ? relay(sender.tab, { stream: blob.stream(), total: blob.size }) : save(sender.tab, { video })),
-  job: ({ id }) => jobs.get(id) ?? null,
-  async showButton() { const s = await settings(); return Boolean(s.showButton && s.server && s.key); },
+  savePlayer: ({ video, blob }, sender) => (blob ? saveBlob(sender.tab, blob) : save(sender.tab, { video })),
+  async connect({ site, accounts }, sender) {
+    if (!sender.url?.startsWith(SELF)) throw new Error('Connect from the extension’s own window.');
+    await browser.storage.local.set({ site, accounts });
+  },
+  async sync({ accounts }, sender) { if (await fromGallery(sender)) await browser.storage.local.set({ accounts }); },
+  async saveLink({ link, choice }, sender) { if (await fromGallery(sender)) await saveLink(link, { choice }); },
 };
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!Object.hasOwn(handlers, message?.type)) return undefined;
@@ -213,8 +230,10 @@ browser.menus.create({ id: 'video', title: 'Save this video to VidVault', contex
 browser.menus.create({ id: 'link', title: 'Save video from this link to VidVault', contexts: ['link'] });
 browser.menus.create({ id: 'page', title: 'Save video on this page to VidVault', contexts: ['page', 'frame'] });
 browser.menus.onClicked.addListener(async (info, tab) => {
-  const target = { video: { video: { src: info.srcUrl, frameUrl: info.frameUrl ?? tab.url } }, link: { link: info.linkUrl }, page: {} }[info.menuItemId];
-  try { await save(tab, target); } catch (err) { notify('Could not save the video', err.message); }
+  try {
+    if (info.menuItemId === 'link') await saveLink(info.linkUrl, { referer: tab.url });
+    else await save(tab, info.menuItemId === 'video' ? { video: { src: info.srcUrl, frameUrl: info.frameUrl ?? tab.url } } : {});
+  } catch (err) { notify('Could not save the video', err.message); }
 });
 
-browser.runtime.onInstalled.addListener(async ({ reason }) => { if (reason === 'install' && !(await settings()).key) browser.runtime.openOptionsPage(); });
+browser.runtime.onInstalled.addListener(async ({ reason }) => { if (reason === 'install' && !(await settings()).site) browser.runtime.openOptionsPage(); });

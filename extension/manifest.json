@@ -1,20 +1,17 @@
 {
   "manifest_version": 2,
   "name": "Save to VidVault",
-  "version": "0.1.0",
-  "description": "Save videos from the pages you visit to your own VidVault gallery.",
+  "version": "1.0.0",
+  "description": "Save videos from the pages you visit to your own cloud storage, and watch them in your VidVault gallery.",
   "browser_specific_settings": {
     "gecko": {
       "id": "save-to-vidvault@vidvault.local",
       "strict_min_version": "142.0",
-      "data_collection_permissions": {
-        "required": ["browsingActivity", "websiteContent"],
-        "optional": ["authenticationInfo"]
-      }
+      "data_collection_permissions": { "required": ["browsingActivity", "websiteContent", "authenticationInfo"] }
     }
   },
-  "permissions": ["<all_urls>", "webRequest", "webRequestBlocking", "cookies", "storage", "menus", "notifications"],
-  "background": { "scripts": ["detect.js", "background.js"] },
+  "permissions": ["<all_urls>", "webRequest", "webRequestBlocking", "storage", "unlimitedStorage", "menus", "notifications"],
+  "background": { "page": "background.html" },
   "content_scripts": [
     { "matches": ["<all_urls>"], "js": ["content.js"], "all_frames": true, "match_about_blank": true, "run_at": "document_idle" }
   ],

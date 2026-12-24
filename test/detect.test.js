@@ -1,11 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs from 'node:fs';
-import vm from 'node:vm';
-
-const module = { exports: {} };
-vm.runInThisContext(`(module) => {${fs.readFileSync(new URL('../extension/detect.js', import.meta.url), 'utf8')}}`)(module);
-const { classify, cleanTitle, planCandidates, readManifest, visibleItems } = module.exports;
+import { classify, cleanTitle, findInPage, planCandidates, readManifest, visibleItems } from '../extension/detect.js';
 
 test('classify tells whole videos from fragments and other files', () => {
   const kind = (o) => classify(o)?.kind ?? null;
@@ -31,10 +26,21 @@ test('master playlists hide their variants, and DRM is spotted', () => {
 });
 
 test('candidates are ordered from most to least certain', () => {
-  const modes = (o) => [...planCandidates(o)].map((c) => `${c.mode} ${c.url}`);
-  assert.deepEqual(modes({ pageUrl: 'https://s.com/w', video: { src: 'https://cdn.com/v.mp4', frameUrl: 'https://s.com/w' }, items: [] }),
-    ['direct https://cdn.com/v.mp4', 'site https://s.com/w', 'page https://s.com/w']);
-  assert.deepEqual(modes({ pageUrl: 'https://s.com/w', video: { src: 'blob:x', frameUrl: 'https://p.com/embed/1' }, items: [{ kind: 'stream', url: 'https://c.com/m.m3u8', frameUrl: 'https://p.com/embed/1', at: 1 }] }),
-    ['site https://p.com/embed/1', 'site https://s.com/w', 'stream https://c.com/m.m3u8', 'page https://p.com/embed/1', 'page https://s.com/w']);
+  const urls = (o) => planCandidates(o).map((c) => `${c.kind} ${c.url} ${c.length ?? '-'}`);
+  assert.deepEqual(urls({ video: { src: 'https://cdn.com/v.mp4', frameUrl: 'https://s.com/w', duration: 9 }, items: [] }), ['direct https://cdn.com/v.mp4 -']);
+  const items = [
+    { kind: 'direct', url: 'https://ad.com/a.mp4', frameUrl: 'https://p.com/embed/1', at: 3 },
+    { kind: 'stream', url: 'https://c.com/other.m3u8', frameUrl: 'https://s.com/w', at: 2 },
+    { kind: 'stream', url: 'https://c.com/m.m3u8', frameUrl: 'https://p.com/embed/1', at: 1 },
+  ];
+  assert.deepEqual(urls({ video: { src: 'blob:x', frameUrl: 'https://p.com/embed/1', duration: 9 }, items }),
+    ['stream https://c.com/m.m3u8 9', 'direct https://ad.com/a.mp4 9', 'stream https://c.com/other.m3u8 9']);
+  assert.deepEqual(planCandidates({ video: null, items: [{ ...items[0], drm: true }] }), []);
   assert.equal(cleanTitle('(12) A song'), 'A song');
+});
+
+test('finds the video in a page behind a link', () => {
+  const html = `<meta property="og:video" content="https://a.b/og.mp4?a=1&amp;b=2"><video><source src="/two.webm"></video>
+    <script>x={"contentUrl":"https:\\/\\/a.b\\/three.mp4","hls":"https:\\/\\/a.b\\/four.m3u8?t=1"}</script><a href="https://a.b/page.html">no</a>`;
+  assert.deepEqual(findInPage(html, 'https://a.b/watch').map((f) => f.url), ['https://a.b/og.mp4?a=1&b=2', 'https://a.b/three.mp4', 'https://a.b/two.webm', 'https://a.b/four.m3u8?t=1']);
 });

@@ -70,8 +70,8 @@
     busy = true;
     try {
       button.textContent = 'Saving…';
-      const id = await window.vidvaultSave(describe(current));
-      button.textContent = id.startsWith('browser-') ? 'Sending… keep this tab open' : 'Saving. You can leave this page';
+      await window.vidvaultSave(describe(current));
+      button.textContent = 'Saving. Keep Firefox open';
     } catch (err) { button.textContent = err.message; }
     setTimeout(() => { busy = false; host.style.display = 'none'; }, 3500);
   }
@@ -98,11 +98,27 @@
   }
 
   const toggle = async () => {
-    const on = await ask({ type: 'showButton' }).catch(() => false);
+    const { site, showButton = true } = await browser.storage.local.get(['site', 'showButton']);
     document.removeEventListener('pointermove', onMove, true);
-    if (on) document.addEventListener('pointermove', onMove, { capture: true, passive: true });
-    else if (host) host.style.display = 'none';
+    if (site && location.href.startsWith(site)) gallery();
+    else if (site && showButton) document.addEventListener('pointermove', onMove, { capture: true, passive: true });
+    if (host) host.style.display = 'none';
   };
-  browser.storage.onChanged.addListener(toggle);
+
+  /* ---------- the person's own gallery ---------- */
+
+  let introduced = false;
+  function gallery() {
+    if (introduced || window !== window.top) return;
+    introduced = true;
+    const sync = () => ask({ type: 'sync', accounts: JSON.parse(localStorage.getItem('vidvault.accounts') ?? '[]') }).catch(() => {});
+    window.addEventListener('vidvault:accounts', sync);
+    window.addEventListener('vidvault:save-link', (e) => { const { link, choice } = JSON.parse(e.detail); ask({ type: 'saveLink', link, choice }).catch(() => {}); });
+    document.documentElement.setAttribute('data-vidvault-extension', '');
+    window.dispatchEvent(new Event('vidvault:extension'));
+    sync();
+  }
+
+  browser.storage.onChanged.addListener((changes) => { if ('site' in changes || 'showButton' in changes) toggle(); });
   toggle();
 })();

@@ -18,7 +18,7 @@ const run = (fn) => async (event) => {
   problem('');
   try { await fn(); button.textContent = 'Started'; await refresh(); } catch (err) { problem(err.message); button.disabled = false; }
 };
-const save = (target) => run(() => ask({ type: 'save', tabId: tab.id, target, useLogin: $('login').checked }));
+const save = (target) => run(() => ask({ type: 'save', tabId: tab.id, target }));
 
 async function scan() {
   try {
@@ -36,7 +36,7 @@ async function savePlayer(video) {
     const results = await browser.tabs.executeScript(tab.id, { code, allFrames: true, matchAboutBlank: true });
     if (results.some(Boolean)) return;
   }
-  await ask({ type: 'save', tabId: tab.id, target: { video }, useLogin: $('login').checked });
+  await ask({ type: 'save', tabId: tab.id, target: { video } });
 }
 
 function drawVideos(videos) {
@@ -57,38 +57,49 @@ async function refresh() {
     $('files').replaceChildren(...items.slice(0, 8).map((i) => el('div', { className: 'item' },
       el('div', { className: 'grow' }, el('div', { className: 'clip', title: i.url, textContent: new URL(i.url).pathname.split('/').filter(Boolean).at(-1) ?? i.url }),
         el('div', { className: 'soft clip', textContent: [i.drm ? 'Protected with DRM' : i.kind === 'stream' ? 'Stream' : 'File', size(i.size), new URL(i.url).hostname].filter(Boolean).join(' · ') })),
-      i.kind === 'direct' && el('button', { textContent: 'Send', title: 'Download with this browser and send it to VidVault. Use this if Save is refused by the site.', onclick: run(() => ask({ type: 'relay', tabId: tab.id, item: i })) }),
-      !i.drm && el('button', { textContent: 'Save', onclick: save({ item: i }) }))));
+      !i.drm && el('button', { textContent: 'Save', onclick: save({ item: i.url }) }))));
   }
   $('jobs-section').hidden = !jobs.length;
   $('jobs').replaceChildren(...jobs.map((j) => {
+    const active = ['queued', 'running'].includes(j.status);
     const bar = j.status === 'running' && el('progress', { max: 1 });
-    if (bar && j.progress !== null) bar.value = j.progress;
+    if (bar && j.progress != null) bar.value = j.progress;
     return el('div', { className: 'item' }, el('div', { className: 'grow' }, el('div', { className: 'clip', textContent: j.title }), bar,
-      el('div', { className: j.status === 'error' ? 'err' : 'soft', textContent: { queued: 'Waiting', running: j.stage, done: 'Saved', error: j.error, cancelled: 'Cancelled' }[j.status] })));
+      el('div', { className: j.status === 'error' ? 'err' : 'soft', textContent: { queued: 'Waiting', running: j.stage, done: 'Saved', error: j.error, cancelled: 'Cancelled' }[j.status] })),
+    j.status !== 'done' && el('button', { textContent: active ? 'Cancel' : 'Try again', onclick: () => ask({ type: active ? 'cancel' : 'retry', id: j.id }).then(refresh) }));
   }));
+}
+
+/** The gallery's address and connections, if this tab shows one. */
+async function readGallery() {
+  try {
+    const code = `document.querySelector('meta[name="application-name"][content="VidVault"]') && { site: location.origin + location.pathname, accounts: JSON.parse(localStorage.getItem('vidvault.accounts') || '[]') }`;
+    return (await browser.tabs.executeScript(tab.id, { code }))[0] || null;
+  } catch { return null; }
 }
 
 (async () => {
   tab = wanted ? await browser.tabs.get(wanted) : (await browser.tabs.query({ active: true, currentWindow: true }))[0];
-  const prefs = { accountId: 'auto', useLogin: false, ...(await browser.storage.local.get()) };
+  const { site, accounts, choice } = await ask({ type: 'state', tabId: tab.id });
   $('settings').onclick = () => { browser.runtime.openOptionsPage(); window.close(); };
-  $('gallery').hidden = !prefs.server;
-  $('gallery').onclick = () => { browser.tabs.create({ url: prefs.server }); window.close(); };
-  let accounts;
-  try { ({ accounts } = await ask({ type: 'ping' })); } catch (err) { problem(err.message); return; }
+  $('gallery').hidden = !site;
+  $('gallery').onclick = () => { browser.tabs.create({ url: site }); window.close(); };
+  $('clear').onclick = () => ask({ type: 'clear' }).then(refresh);
+
+  const gallery = await readGallery();
+  if (gallery && gallery.site !== site && /^(https:|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(gallery.site)) {
+    $('offer').hidden = false;
+    $('offer-site').textContent = gallery.site;
+    $('connect').onclick = async () => { await ask({ type: 'connect', ...gallery }); location.reload(); };
+    return;
+  }
+  if (!site) { $('lost').hidden = false; return; }
+  if (!accounts.length) problem('Your gallery has no storage yet. Open it and connect some under Storage.');
   $('account').append(new Option('Automatic (most free space)', 'auto'), ...accounts.map((a) => new Option(a.name, a.id)));
-  $('account').value = accounts.some((a) => a.id === prefs.accountId) ? prefs.accountId : 'auto';
-  $('account').onchange = () => browser.storage.local.set({ accountId: $('account').value });
-  $('login').checked = prefs.useLogin;
-  $('login').onchange = async () => {
-    // Firefox asks once before any login data may leave the browser.
-    if ($('login').checked) $('login').checked = await browser.permissions.request({ data_collection: ['authenticationInfo'] }).catch(() => false);
-    await browser.storage.local.set({ useLogin: $('login').checked });
-  };
-  $('page').onclick = save({});
+  $('account').value = accounts.some((a) => a.id === choice) ? choice : 'auto';
+  $('account').onchange = () => browser.storage.local.set({ choice: $('account').value });
   $('ready').hidden = false;
-  drawVideos(await scan());
+  drawVideos(gallery ? [] : await scan());
   await refresh();
   setInterval(() => refresh().catch(() => {}), 1000);
 })();
