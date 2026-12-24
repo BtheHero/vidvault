@@ -1,0 +1,19 @@
+:root { color-scheme: light dark; --bg: #f1f3ef; --panel: #fff; --ink: #17201c; --soft: #59645e; --line: #d5dad2; --accent: #c8391f; --on: #fff; --bad: #b3261e; font: 14px/1.4 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+@media (prefers-color-scheme: dark) { :root { --bg: #111412; --panel: #1a1f1c; --ink: #ecefea; --soft: #9da8a1; --line: #2e3631; --accent: #ff7152; --on: #1c0a05; --bad: #ff8d84; } }
+* { box-sizing: border-box; } body { margin: 0; } [hidden] { display: none !important; }
+h1 { font-size: 1.05rem; margin: 0; } h2 { font-size: .85rem; margin: 0; color: var(--soft); font-weight: 600; } p { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+button { min-height: 32px; padding: 0 .75rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); font-weight: 600; cursor: pointer; white-space: nowrap; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on); }
+button:disabled { opacity: .55; cursor: default; }
+input:not([type=checkbox]), select { width: 100%; min-height: 36px; padding: .35rem .6rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+input[type=checkbox] { accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+label.field { display: grid; gap: .25rem; font-weight: 600; } .check { display: flex; gap: .5rem; align-items: baseline; }
+.soft { color: var(--soft); font-weight: 400; font-size: .9em; } .err { color: var(--bad); }
+.stack { display: grid; gap: .8rem; } .row { display: flex; gap: .5rem; align-items: center; } .grow { flex: 1; min-width: 0; }
+.item { display: flex; gap: .7rem; align-items: center; padding: .6rem 0; border-top: 1px solid var(--line); }
+.item img { width: 72px; aspect-ratio: 16/9; object-fit: cover; border-radius: 5px; background: #000; }
+.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+progress { width: 100%; height: 5px; accent-color: var(--accent); }
+body.popup { width: 380px; padding: 1rem; } body.options { max-width: 520px; margin: 0 auto; padding: 2.5rem 1rem; }

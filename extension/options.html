@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Save to VidVault settings</title><link rel="stylesheet" href="ui.css"></head>
+<body class="options">
+<form id="form" class="stack">
+  <h1>Connect to your VidVault</h1>
+  <p class="soft">Open your VidVault site, go to Extension and create a key.</p>
+  <label class="field">VidVault address <input id="server" type="url" required placeholder="http://localhost:8080"></label>
+  <label class="field">Key <input id="key" type="password" required autocomplete="off" placeholder="vv_…"></label>
+  <label class="check"><input id="showButton" type="checkbox"> Show a save button when I point at a video</label>
+  <div class="row"><button class="main">Connect</button><span id="status" role="status"></span></div>
+</form>
+<script src="options.js"></script>
+</body></html>

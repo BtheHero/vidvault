@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="ui.css"></head>
+<body class="popup">
+<div class="stack">
+  <div class="row"><h1 class="grow">Save to VidVault</h1><button id="gallery">Gallery</button><button id="settings">Settings</button></div>
+  <p id="problem" class="err" role="alert" hidden></p>
+  <div id="ready" class="stack" hidden>
+    <section><h2>Videos on this page</h2><div id="videos"></div></section>
+    <section id="files-section" hidden><h2>Files the page loaded</h2><div id="files"></div></section>
+    <button id="page">Find a video from the page address</button>
+    <label class="field">Store in <select id="account"></select></label>
+    <label class="check"><input type="checkbox" id="login"><span>Use my login for this site<br><span class="soft">Sends this site's cookies to your VidVault for this download, for videos only you can see.</span></span></label>
+    <section id="jobs-section" hidden><h2>Recent</h2><div id="jobs"></div></section>
+  </div>
+</div>
+<script src="popup.js"></script>
+</body></html>
