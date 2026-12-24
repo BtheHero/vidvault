@@ -19,6 +19,28 @@ export async function megaLogin({ email, password, code }) {
   return { email, key, sid, name, user };
 }
 
+/**
+ * To browsers, MEGA sends an old copy of the file list, with a bookmark (sn) from which to ask what changed since.
+ * megajs only does that when it keeps a connection open all the time, so it is done here, once per look.
+ */
+async function catchUp(storage, sid, sn) {
+  for (let failures = 0; sn;) {
+    const res = await storage.api.fetch(`${endpoints.mega}sc?${new URLSearchParams({ sn, sid })}`, { method: 'POST' }).catch(() => null);
+    const answer = res?.ok ? await res.json() : -3; // -3 means try again
+    if (answer === -3 && ++failures < 6) { await sleep(250 * 2 ** failures); continue; }
+    if (typeof answer === 'number') throw new Error(`MEGA did not send the latest list of files (${answer}).`);
+    for (const change of answer.a ?? []) {
+      if (change.a === 't') {
+        for (const node of change.t?.f ?? []) { storage.parents.set(node.h, node.p); storage._importFile(node); }
+      } else if (change.a === 'd') { // also sent when something moves, followed by a "t" with its new place
+        delete storage.files[change.n];
+        storage.parents.delete(change.n);
+      } else if (change.a === 'u' && change.at) storage.files[change.n]?.decryptAttributes(change.at);
+    }
+    sn = answer.w ? null : answer.sn; // w: nothing more for now
+  }
+}
+
 export function createMega(config) {
   let session = null;
 
@@ -31,7 +53,11 @@ export function createMega(config) {
       storage.parents = new Map();
       const add = storage._importFile;
       storage._importFile = function remember(node) { this.parents.set(node.h, node.p); return add.call(this, node); };
+      let sn;
+      const request = storage.api.request.bind(storage.api);
+      storage.api.request = (json, done, ...rest) => request(json, json.a === 'f' ? (err, answer) => { sn = answer?.sn; done(err, answer); } : done, ...rest);
       await storage.reload(true);
+      await catchUp(storage, config.sid, sn);
       storage.status = 'ready'; // megajs leaves restored sessions marked as closed
       return storage;
     })().catch((err) => {

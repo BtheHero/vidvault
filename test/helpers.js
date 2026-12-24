@@ -83,6 +83,31 @@ function cors(req, res, { allow, expose }) {
 export async function fakeMega() {
   const server = require('mega-mock')({ dataFolder: tmp('mega') });
   for (const [user, data] of Object.entries(require('mega-mock/cli/preloaded-users.json'))) server.state.loginData.set(user, data);
+  // Like the real MEGA does for browsers: the list of files is an old copy, and what changed since comes from /sc.
+  const [handle] = server.listeners('request');
+  server.removeAllListeners('request');
+  let latest = [];
+  server.on('request', (req, res) => {
+    if (req.url.startsWith('/sc')) {
+      const answer = new URL(req.url, 'http://x').searchParams.get('sn') === 'old'
+        ? { a: [...latest.flatMap((f) => [{ a: 't', t: { f: [f] } }]), ...(latest.length ? [{ a: 't', t: { f: [{ ...latest.at(-1), h: 'DELETED0' }] } }, { a: 'd', n: 'DELETED0' }] : [])], sn: 'new' }
+        : { w: 'http://wait' };
+      res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(answer));
+    }
+    const end = res.end.bind(res);
+    res.end = (data, ...rest) => {
+      let list;
+      try { list = JSON.parse(data); } catch { /* not the answer to a request */ }
+      if (!list?.[0]?.f || !list[0].ok) return end(data, ...rest);
+      latest = list[0].f.filter((f) => f.t < 2);
+      list[0].f = list[0].f.filter((f) => f.t >= 2);
+      const text = JSON.stringify([{ ...list[0], sn: 'old' }]);
+      res.setHeader('Content-Length', Buffer.byteLength(text));
+      return end(text);
+    };
+    return handle(req, res);
+  });
   return { ...(await listen(server)), state: server.state };
 }
 
