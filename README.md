@@ -46,6 +46,10 @@ Open your VidVault site, press the extension's toolbar button and choose **Conne
 
 Firefox downloads the video with your own connection and login, then uploads it. Keep Firefox open while it works.
 
+### Save only a section
+
+Tick **Save only a section** in the extension's window and give the times, for example from 5:54 to 23:11, then press **Save**. **Now** fills in the moment the player is at. An empty end means the end of the video. Only that part is downloaded, unless the site hands out whole files only. The section can begin a few seconds early, because a video can only start at a complete frame. The times are those of the video itself, so an advert that the site plays first does not count.
+
 ### Continue an unfinished save
 
 The extension's window lists saves that stopped because you pressed **Pause**, the connection failed or Firefox was closed. Press **Resume** to go on with what was already downloaded. If the video's link has expired, reload the page, press play and save it again: that continues the same download.
@@ -91,7 +95,7 @@ Player ◄── service worker ◄── page: fetches and decrypts the part be
 ```
 
 - `docs/` is the site. `docs/lib/storage/` has one file per service, and `index.js` there describes how to add one.
-- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes. `docs/cutter.js` is the cutting editor and `docs/cut.js` writes the shorter file.
+- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes. `docs/cutter.js` is the cutting editor and `docs/lib/cut.js` writes the shorter file, also when the extension saves only a section.
 - `extension/detect.js` decides what counts as a video, `download.js` fetches it, `dash.js` handles DASH streams.
 - `extension/shared/` is a copy of `docs/lib` and `docs/vendor`. Run `npm run sync` after changing those.
 - `docs/vendor/` holds [megajs](https://github.com/qgustavor/mega) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0) and [aws4fetch](https://github.com/mhart/aws4fetch) (MIT), unmodified. `npm run vendor` refreshes them from `node_modules`.

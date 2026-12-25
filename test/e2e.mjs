@@ -220,6 +220,46 @@ try {
       });
     }
 
+    await step('saves only a section, and another one after it', async () => {
+      await driver.get(`${web.url}/hls`);
+      await sleep(1500);
+      const arrives = async (title, seconds) => {
+        const job = await driver.wait(async () => { const j = (await inExtension("{ type: 'state', tabId: 0 }")).value.jobs.find((x) => x.title === title); if (j?.status === 'error') throw new Error(j.error); return j?.status === 'done' && j; }, 15000);
+        const { duration } = JSON.parse(s3.objects.get('vidvault/vidvault-index.json').data).videos[job.videoId];
+        assert.ok(Math.abs(duration - seconds) < 0.2, `${title} is ${duration} s long`);
+      };
+      const set = (id, value) => driver.executeScript('const i = document.getElementById(arguments[0]); i.value = arguments[1]; i.dispatchEvent(new Event("input", { bubbles: true }))', id, value);
+      await driver.executeScript('v.currentTime = 4');
+      await withPopup(async () => {
+        await driver.findElement(By.id('part-on')).click();
+        await set('part-from', '0:05');
+        await set('part-to', '0:03');
+        await pressSave('#videos');
+        await driver.wait(until.elementTextContains(driver.findElement(By.id('problem')), 'must end after it starts'), 3000);
+        await set('part-from', '0:02');
+        await driver.findElement(By.id('to-now')).click();
+        await driver.wait(async () => await driver.findElement(By.id('part-to')).getAttribute('value') === '0:04', 3000);
+        await shot('ext-section');
+        await pressSave('#videos');
+        await arrives('Streaming player (0:02 to 0:04)', 2);
+        await set('part-from', '0:04');
+        await set('part-to', '');
+        await pressSave('#videos');
+        await arrives('Streaming player (0:04 to the end)', 2);
+        await shot('ext-section-saved');
+      });
+      for (const [page, title, where] of [['/dash2', 'Dash numbers', '#files'], ['/memory', 'Built in memory', '#videos']]) {
+        await driver.get(web.url + page);
+        await sleep(1500);
+        await withPopup(async () => {
+          await driver.findElement(By.id('part-on')).click();
+          await set('part-from', '0:02');
+          await pressSave(where);
+          await arrives(`${title} (0:02 to the end)`, page === '/memory' ? 6 : 4); // the file in memory has one complete frame only
+        });
+      }
+    });
+
     await step('shows size, speed and time left while it works', async () => {
       await driver.get(`${web.url}/crawl`);
       await sleep(1000);

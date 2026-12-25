@@ -28,6 +28,7 @@
   const describe = (video) => ({
     src: video.currentSrc || video.src || '',
     frameUrl: location.href,
+    time: video.currentTime,
     duration: Number.isFinite(video.duration) ? video.duration : null,
     width: video.videoWidth, height: video.videoHeight,
     area: video.clientWidth * video.clientHeight,

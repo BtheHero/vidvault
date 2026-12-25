@@ -1,7 +1,7 @@
 import { act, ago, bytes, clock, confirmDialog, dialog, field, h, toast } from './ui.js';
 import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogle, importAccounts, library, loadLibrary, quota, redirectUri } from './store.js';
 import { withControls } from './controls.js';
-import { openForCutting, writeParts } from './cut.js';
+import { openForCutting, writeParts } from './lib/cut.js';
 import { openCutter } from './cutter.js';
 import { createFrames } from './frames.js';
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { keptParts, openForCutting, readAhead, tidy, writeParts } from '../docs/cut.js';
+import { keptParts, openForCutting, parseStamp, readAhead, stamp, tidy, writeParts } from '../docs/lib/cut.js';
 import endpoints from '../docs/lib/endpoints.js';
 import { addBoard, addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
@@ -13,8 +13,7 @@ import { createMeter, describeTransfer } from '../docs/lib/progress.js';
 import { createQueue } from '../docs/lib/queue.js';
 import { driverFor, testAccount } from '../docs/lib/storage/index.js';
 import { megaLogin } from '../docs/lib/storage/mega.js';
-import { downloadFile, downloadStream } from '../extension/download.js';
-import { finished } from '../extension/download.js';
+import { cutFile, downloadFile, downloadStream, finished } from '../extension/download.js';
 import { keepPieces, memoryStore, stableUrl } from '../extension/keep.js';
 import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
 
@@ -368,10 +367,49 @@ test('what a request brought in is kept when the reader stops it halfway', async
   assert.equal((await store.kept()).bytes, 400_000);
 });
 
+const frames = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).toString().split('\n').filter((l) => l && l[0] !== '#').map((l) => l.split(',')[5].trim());
+test('saves only a section of a file or stream, from the complete frame before it', async () => {
+  const [was, out] = [frames(path.join(samples, 'clip.mp4')), path.join(samples, 'section.mp4')];
+  const matches = async (file, from, to, name) => {
+    fs.writeFileSync(out, await read(file.blob));
+    const now = frames(out);
+    const extra = now.length - (to - from);
+    assert.ok(file.cut && extra >= 0 && extra <= 3, `${name}: ${extra} frames more than wanted`);
+    assert.deepEqual(now, was.slice(from, to + extra), name);
+  };
+  // A complete frame every 2 seconds, 24 frames a second.
+  for (const [name, load] of [['clip.mp4', downloadFile], ['clip.mkv', downloadFile], ['master.m3u8', downloadStream], ['split.m3u8', downloadStream], ['locked.m3u8', downloadStream]]) {
+    const store = memoryStore();
+    const run = counting();
+    await matches(await load(run.get, `https://a.b/${name}`, { ...run.tools(store), length: 6, section: { start: 2.5, end: 4.5 } }), 48, 108, name);
+    assert.deepEqual((await store.names()).sort(), ['joined', 'meta.json'], name);
+    assert.ok((await finished(store)).cut); // for when only the upload is missing
+    await matches(await load(run.get, `https://a.b/${name}`, { ...run.tools(memoryStore()), section: { start: 4, end: 99 } }), 96, 144, `${name} to the end`);
+    await assert.rejects(load(run.get, `https://a.b/${name}`, { ...run.tools(memoryStore()), section: { start: 60, end: null } }), /starts after the end. This video is 0:06/, name);
+  }
+
+  // A stopped one continues with what it has.
+  const store = memoryStore();
+  const section = { start: 0, end: 4 };
+  const first = counting({ limit: 600_000 });
+  await assert.rejects(downloadStream(first.get, 'https://a.b/master.m3u8', { ...first.tools(store), section }), /stopped/);
+  const kept = (await store.kept()).bytes;
+  assert.ok(kept > 100_000, `kept ${kept}`);
+  const second = counting();
+  await matches(await downloadStream(second.get, 'https://a.b/master.m3u8', { ...second.tools(store), section }), 0, 96, 'continued');
+
+  // A site that only sends whole files: download it all, then cut.
+  const whole = counting({ ranges: false });
+  const other = memoryStore();
+  const file = await downloadFile(whole.get, 'https://a.b/clip.mp4', { ...whole.tools(other), section });
+  assert.ok(!file.cut);
+  await matches(await cutFile(file, { start: 2, end: 4 }, { ...tools(), store: other }), 48, 96, 'cut afterwards');
+  assert.deepEqual((await other.names()).sort(), ['joined', 'meta.json']);
+});
+
 test('cutting keeps every frame outside the cuts exactly as it was', async () => {
   assert.deepEqual(tidy([{ start: 5, end: 9 }, { start: -1, end: 2 }, { start: 8, end: 12 }, { start: 3, end: 3 }], 10), [{ start: 0, end: 2 }, { start: 5, end: 10 }]);
   assert.deepEqual(keptParts([{ start: 5, end: 9 }], 10), [{ start: 0, end: 5 }, { start: 9, end: 10 }]);
-  const frames = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).toString().split('\n').filter((l) => l && l[0] !== '#').map((l) => l.split(',')[5].trim());
   for (const name of ['clip.mp4', 'clip.webm']) {
     const data = fs.readFileSync(path.join(samples, name));
     let failures = 2; // a dropped connection now and then is no reason to stop

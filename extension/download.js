@@ -1,12 +1,14 @@
 import { dashToHls } from './dash.js';
 import { readManifest } from './detect.js';
 import { keepPieces, memoryStore, stableUrl } from './keep.js';
+import { cuttable, openForCutting, stamp, writeParts } from './shared/lib/cut.js';
 import { inspect, mediabunny, repackage } from './shared/lib/media.js';
 import { sleep } from './shared/lib/util.js';
 
 /*
  * Each download gets a function `get(url, options)` that fetches the way the page did.
- * and a store (see keep.js) that holds what it has so far. Both ways below return { blob, type, name }.
+ * and a store (see keep.js) that holds what it has so far. All ways below return { blob, type, name, cut }.
+ * section: { start, end } in seconds, to save only that part. cut says that this was done already.
  */
 
 const refused = (what, status) => new Error(`The site refused the ${what} (HTTP ${status}).${[401, 403, 410].includes(status) ? ' Its link has probably expired. Reload the page, press play and save again.' : ''}`);
@@ -21,14 +23,15 @@ const partName = (n) => `f.${String(n).padStart(6, '0')}`;
 
 /** What a store holds if everything was downloaded already, for example when only the upload failed. */
 export async function finished(store) {
-  const { done, type, name } = await store.meta();
-  if (done === 'stream') { const blob = await store.get('joined'); return blob && { blob, type, name }; }
+  const { done, type, name, cut = false } = await store.meta();
+  if (done === 'stream') { const blob = await store.get('joined'); return blob && { blob, type, name, cut }; }
   return done ? { blob: new Blob(await fileParts(store), { type }), type, name } : null;
 }
 const fileParts = async (store) => Promise.all((await store.names()).filter((n) => n.startsWith('f.')).sort().map((n) => store.get(n)));
 
 /** A plain file. Picks up where it stopped, whether the connection dropped just now or the store is from an earlier day. */
-export async function downloadFile(get, url, { signal, onStage, length, store = memoryStore() }) {
+export async function downloadFile(get, url, { signal, onStage, length, section, store = memoryStore() }) {
+  if (section) { const part = await downloadPart(get, url, { signal, onStage, length, store, section }); if (part) return part; }
   const name = new URL(url).pathname;
   const from = stableUrl(url);
   let meta = await store.meta();
@@ -111,16 +114,9 @@ export async function downloadFile(get, url, { signal, onStage, length, store = 
   return { blob, type: meta.type, name };
 }
 
-/** An HLS or DASH stream: fetches the pieces of the best quality and joins them into one file. */
-export async function downloadStream(get, url, { signal, onStage, length, store = memoryStore() }) {
-  onStage('Reading the stream');
-  const res = await get(url, { signal });
-  if (!res.ok) throw refused('stream', res.status);
-  const text = await res.text();
-  if (readManifest(text, url).drm) throw new Error('This video is protected with DRM.');
-  const { CustomPathedSource, BufferSource, HLS_FORMATS, Input, MP4, UrlSource } = await mediabunny();
-  const formats = [...new Set([...HLS_FORMATS, MP4])];
-  const base = res.url || url;
+/** Fetches pieces of a file or stream for Mediabunny, keeping each in the store. */
+async function pieceSource(get, store, signal) {
+  const { UrlSource } = await mediabunny();
   const pieces = await keepPieces(get, store);
   let refusedPiece = null;
   const fetchFn = async (input, init = {}) => {
@@ -128,8 +124,71 @@ export async function downloadStream(get, url, { signal, onStage, length, store 
     refusedPiece = answer.status >= 400 ? answer.status : null;
     return answer;
   };
-  // Gives up on a piece after a few tries, so a dead stream fails with a message.
-  const remote = (path) => new UrlSource(path, { fetchFn, handleUnhandledError: (err) => { if (!signal.aborted) console.warn(err); }, getRetryDelay: (attempts) => (signal.aborted || attempts >= 4 ? null : 2 ** attempts) });
+  return {
+    moved: () => pieces.moved(),
+    refused: () => refusedPiece,
+    // Gives up on a piece after a few tries, so a dead stream fails with a message.
+    remote: (path) => new UrlSource(path, { fetchFn, handleUnhandledError: (err) => { if (!signal.aborted) console.warn(err); }, getRetryDelay: (attempts) => (signal.aborted || attempts >= 4 ? null : 2 ** attempts) }),
+  };
+}
+
+/** Writes one section of an opened video to the store. zero: the time in the file at which players start counting. */
+async function writeSection(file, section, zero, { signal, onProgress, store }) {
+  const duration = (await file.input.getDurationFromMetadata().catch(() => null) ?? await file.input.computeDuration()) - zero;
+  if (section.start >= duration - 0.1) throw final(`The section starts after the end. This video is ${stamp(duration)} long.`);
+  const part = { start: section.start + zero, end: Math.min(section.end ?? Infinity, duration) + zero };
+  // It begins at the complete frame before the start, or at one so close after it that nobody would notice.
+  const { after } = await file.keys(part.start);
+  if (after !== null && after - part.start < 0.1 && after < part.end) part.start = after;
+  const made = await writeParts(file, [part], { signal, onProgress, temp: () => store.temp('joined') });
+  const blob = await made.temp.file();
+  const meta = { ...(await store.meta()), type: `video/${made.ext}`, done: 'stream', cut: true };
+  await store.setMeta(meta);
+  for (const name of await store.names()) if (/^[fpx]\./.test(name)) await store.remove(name); // no longer needed
+  return { blob, type: meta.type, name: meta.name, cut: true };
+}
+
+/** Cuts a section out of a file that is already here. */
+export async function cutFile({ blob }, section, { signal, onStage, store }) {
+  onStage('Cutting the section', 0);
+  const file = await openForCutting({ size: blob.size, read: async (start, end) => new Uint8Array(await blob.slice(start, end).arrayBuffer()) }, { signal, ahead: true });
+  try { return await writeSection(file, section, 0, { signal, onProgress: (p) => onStage('Cutting the section', p), store }); } finally { file.close(); }
+}
+
+/** Downloads only what is needed for a section of a file. Returns null when the site only hands out whole files. */
+async function downloadPart(get, url, { signal, onStage, length, store, section }) {
+  const trial = await get(url, { signal, headers: { Range: 'bytes=0-1' } });
+  trial.body?.cancel().catch(() => {});
+  if (!trial.ok) throw refused('download', trial.status);
+  if (trial.status !== 206 || (await store.meta()).total) return null; // total: the whole file is on its way already
+  if (/^text\/html/i.test(trial.headers.get('content-type') ?? '')) throw new Error('The site sent a web page instead of the video.');
+  const { ALL_FORMATS, Input } = await mediabunny();
+  const source = await pieceSource(get, store, signal);
+  onStage('Finding the section');
+  let file;
+  try {
+    file = await cuttable(new Input({ formats: ALL_FORMATS, source: source.remote(url) }));
+    if (length && !sameLength(await file.input.getDurationFromMetadata().catch(() => null), length)) throw new Error(WRONG);
+    await store.setMeta({ from: stableUrl(url), name: new URL(url).pathname });
+    return await writeSection(file, section, 0, { signal, store, onProgress: progressOf(source, onStage) });
+  } catch (err) {
+    throw signal.aborted ? signal.reason : source.refused() ? refused('download', source.refused()) : err;
+  } finally { file?.close(); }
+}
+const progressOf = (source, onStage) => (p) => onStage('Downloading the section', p, { loaded: source.moved(), total: p > 0.03 ? source.moved() / p : null, estimated: true });
+
+/** An HLS or DASH stream: fetches the pieces of the best quality and joins them into one file. */
+export async function downloadStream(get, url, { signal, onStage, length, section, store = memoryStore() }) {
+  onStage('Reading the stream');
+  const res = await get(url, { signal });
+  if (!res.ok) throw refused('stream', res.status);
+  const text = await res.text();
+  if (readManifest(text, url).drm) throw new Error('This video is protected with DRM.');
+  const { CustomPathedSource, BufferSource, HLS_FORMATS, Input, MP4 } = await mediabunny();
+  const formats = [...new Set([...HLS_FORMATS, MP4])];
+  const base = res.url || url;
+  const pieces = await pieceSource(get, store, signal);
+  const { remote } = pieces;
 
   let makeInput;
   if (/<MPD[\s>]/.test(text)) {
@@ -153,10 +212,15 @@ export async function downloadStream(get, url, { signal, onStage, length, store 
       if (!sameLength(await video.getDurationFromMetadata(), length)) throw new Error(WRONG);
     } finally { probe.dispose(); }
     await store.setMeta({ from: stableUrl(url), name: new URL(url).pathname });
+    if (section) {
+      const file = await cuttable(makeInput());
+      // Players count from the first picture, whatever time the stream itself gives it.
+      try { return await writeSection(file, section, await file.video.getFirstTimestamp(), { signal, store, onProgress: progressOf(pieces, onStage) }); } finally { file.close(); }
+    }
     made = await repackage(makeInput, { signal, temp: () => store.temp('joined'), onProgress: (p, written) => onStage('Downloading', p, { loaded: written, total: p > 0.03 ? Math.max(written, written / p) : null, estimated: true, moved: pieces.moved() || null }) });
     if (!made) await store.clear();
     if (!made) throw new Error('This stream uses a format that cannot be stored as one file.');
-  } catch (err) { throw refusedPiece && !signal.aborted ? refused('stream', refusedPiece) : err; }
+  } catch (err) { throw pieces.refused() && !signal.aborted ? refused('stream', pieces.refused()) : err; }
   const blob = await made.temp.file();
   const meta = { ...(await store.meta()), type: `video/${made.ext}`, done: 'stream' };
   await store.setMeta(meta);

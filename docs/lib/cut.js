@@ -1,6 +1,6 @@
-import { mediabunny } from './lib/media.js';
-import { createTemp } from './lib/temp.js';
-import { sleep } from './lib/util.js';
+import { mediabunny } from './media.js';
+import { createTemp } from './temp.js';
+import { sleep } from './util.js';
 
 /*
  * Removes parts of a video without converting it: the picture and sound that stay are copied as they are. That is quick
@@ -8,6 +8,19 @@ import { sleep } from './lib/util.js';
  */
 
 const LATE = 24; // frames can be stored this far out of order
+
+/** 3725.4 -> 1:02:05.4 */
+export function stamp(seconds) {
+  const tenths = Math.round(seconds * 10);
+  const s = Math.floor(tenths / 10);
+  const [hours, minutes] = [Math.floor(s / 3600), Math.floor(s / 60) % 60];
+  return `${hours ? `${hours}:${String(minutes).padStart(2, '0')}` : minutes}:${String(s % 60).padStart(2, '0')}.${tenths % 10}`;
+}
+/** The other way round, or null. Also takes plain seconds. */
+export function parseStamp(text) {
+  if (!/^\s*(\d+:){0,2}\d+([.,]\d+)?\s*$/.test(text)) return null;
+  return text.trim().replace(',', '.').split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
+}
 
 /** Sorted, without overlaps, within the video. */
 export function tidy(cuts, duration) {
@@ -61,7 +74,7 @@ export function readAhead(read, size) {
  * Throws when it is not a kind that can be cut.
  */
 export async function openForCutting(from, { signal, ahead = false } = {}) {
-  const { ALL_FORMATS, CustomSource, EncodedPacketSink, Input } = await mediabunny();
+  const { ALL_FORMATS, CustomSource, Input } = await mediabunny();
   const read = async (start, end) => {
     for (let attempt = 1; ; attempt++) {
       try { return await from.read(start, end); } catch (err) {
@@ -71,6 +84,12 @@ export async function openForCutting(from, { signal, ahead = false } = {}) {
     }
   };
   const input = new Input({ formats: ALL_FORMATS, source: new CustomSource({ getSize: () => from.size, prefetchProfile: ahead ? 'none' : 'fileSystem', handleUnhandledError: () => {}, read: ahead ? readAhead(read, from.size) : read }) });
+  return cuttable(input);
+}
+
+/** The same for a Mediabunny Input. Closing it closes the Input. */
+export async function cuttable(input) {
+  const { EncodedPacketSink } = await mediabunny();
   let video;
   try { video = await input.getPrimaryVideoTrack(); } catch (err) {
     input.dispose();

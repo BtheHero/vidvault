@@ -13,6 +13,13 @@
   <div id="ready" class="stack" hidden>
     <section><h2>Videos on this page</h2><div id="videos"></div></section>
     <section id="files-section" hidden><h2>Files the page loaded</h2><div id="files"></div></section>
+    <section id="part">
+      <label class="check"><input type="checkbox" id="part-on"> Save only a section</label>
+      <div id="part-times" class="row times" hidden>
+        <label>From <input id="part-from" value="0:00" inputmode="numeric" autocomplete="off"></label><button id="from-now" title="Use the moment the player is at">Now</button>
+        <label>to <input id="part-to" placeholder="the end" inputmode="numeric" autocomplete="off"></label><button id="to-now" title="Use the moment the player is at">Now</button>
+      </div>
+    </section>
     <label class="field">Store in <select id="account"></select></label>
     <section id="jobs-section" hidden><div class="row"><h2 class="grow">Recent</h2><button id="clear">Clear</button></div><div id="jobs"></div></section>
   </div>

@@ -1,10 +1,11 @@
 /* globals browser */
+import { parseStamp, stamp } from './shared/lib/cut.js';
 import { bytes, describeTransfer } from './shared/lib/progress.js';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...children) => { const node = Object.assign(document.createElement(tag), props); node.append(...children.filter(Boolean)); return node; };
 const ask = async (message) => { const { value, error } = await browser.runtime.sendMessage(message); if (error) throw new Error(error); return value; };
-const clock = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '');
+const clock = (s) => (s ? stamp(Math.floor(s)).replace(/\.0$/, '') : '');
 const problem = (text) => { $('problem').textContent = text; $('problem').hidden = !text; };
 
 // Tests open the popup as a page and name the tab to act on.
@@ -18,7 +19,17 @@ const run = (fn) => async (event) => {
   problem('');
   try { await fn(); button.textContent = 'Started'; await refresh(); } catch (err) { problem(err.message); button.disabled = false; }
 };
-const save = (target) => run(() => ask({ type: 'save', tabId: tab.id, target }));
+/** The section to save, or null for the whole video. */
+function readSection(length) {
+  if (!$('part-on').checked) return null;
+  const start = parseStamp($('part-from').value || '0');
+  const end = $('part-to').value.trim() ? parseStamp($('part-to').value) : null;
+  if (start === null || (end === null && $('part-to').value.trim())) throw new Error('Write times like 5:54 or 1:02:03.');
+  if (end !== null && end <= start) throw new Error('The section must end after it starts.');
+  if (length && start >= length) throw new Error(`This video is only ${clock(length)} long.`);
+  return { start, end };
+}
+const save = (target) => run(() => ask({ type: 'save', tabId: tab.id, target, section: readSection() }));
 
 async function scan() {
   try {
@@ -30,13 +41,14 @@ async function scan() {
 }
 
 async function savePlayer(video) {
+  const section = readSection(video.duration);
   // A video built in memory only exists inside its page, so that page has to send it.
   if (video.src.startsWith('blob:')) {
-    const code = `(async () => { const v = ${JSON.stringify(video)}; if (location.href !== v.frameUrl) return null; const b = await fetch(v.src).then((r) => r.blob()).catch(() => null); return b && b.size ? window.vidvaultSave(v) : null; })()`;
+    const code = `(async () => { const v = ${JSON.stringify({ ...video, section })}; if (location.href !== v.frameUrl) return null; const b = await fetch(v.src).then((r) => r.blob()).catch(() => null); return b && b.size ? window.vidvaultSave(v) : null; })()`;
     const results = await browser.tabs.executeScript(tab.id, { code, allFrames: true, matchAboutBlank: true });
     if (results.some(Boolean)) return;
   }
-  await ask({ type: 'save', tabId: tab.id, target: { video } });
+  await ask({ type: 'save', tabId: tab.id, target: { video }, section });
 }
 
 function drawVideos(videos) {
@@ -125,6 +137,16 @@ async function readGallery() {
   $('account').onchange = () => browser.storage.local.set({ choice: $('account').value });
   $('ready').hidden = false;
   drawVideos(gallery ? [] : await scan());
+  $('part-on').onchange = () => { $('part-times').hidden = !$('part-on').checked; };
+  // Another section of the same video can be saved right away.
+  const again = () => { problem(''); for (const b of document.querySelectorAll('#videos button, #files button')) if (b.disabled && b.textContent === 'Started') { b.disabled = false; b.textContent = 'Save'; } };
+  for (const type of ['input', 'click']) $('part').addEventListener(type, again);
+  for (const [button, input] of [['from-now', 'part-from'], ['to-now', 'part-to']]) {
+    $(button).onclick = async () => {
+      const [player] = await scan() ?? [];
+      if (player) $(input).value = clock(player.time) || '0:00'; else problem('No player was found on this page.');
+    };
+  }
   await refresh();
   setInterval(() => refresh().catch(() => {}), 1000);
 })();

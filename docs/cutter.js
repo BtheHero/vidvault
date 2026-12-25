@@ -1,21 +1,8 @@
-import { keptParts, openForCutting, tidy } from './cut.js';
+import { keptParts, openForCutting, parseStamp, stamp, tidy } from './lib/cut.js';
 import { act, bytes, dialog, field, h, toast } from './ui.js';
 
 const STRIP = 64; // height in pixels
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-/** 3725.4 -> 1:02:05.4 */
-export function stamp(seconds) {
-  const tenths = Math.round(seconds * 10);
-  const s = Math.floor(tenths / 10);
-  const [hours, minutes] = [Math.floor(s / 3600), Math.floor(s / 60) % 60];
-  return `${hours ? `${hours}:${String(minutes).padStart(2, '0')}` : minutes}:${String(s % 60).padStart(2, '0')}.${tenths % 10}`;
-}
-/** The other way round, or null. Also takes plain seconds. */
-export function parseStamp(text) {
-  if (!/^\s*(\d+:){0,2}\d+([.,]\d+)?\s*$/.test(text)) return null;
-  return text.trim().replace(',', '.').split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
-}
-
 /**
  * The panel under the player where parts of a video are marked for removal. While it is open, playing skips them.
  * source: { size, read }. save(parts, choices) starts the work.
