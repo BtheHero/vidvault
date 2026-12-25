@@ -116,6 +116,8 @@ main.narrow { max-width: 900px; margin: 0 auto; padding-top: 1.5rem; }
 .film { position: absolute; inset: 0; overflow: hidden; border-radius: 6px; background: var(--sunk); }
 .film canvas { width: 100%; height: 100%; display: block; }
 .mark { position: absolute; inset: 0 auto 0 0; min-width: 2px; background: repeating-linear-gradient(135deg, rgb(20 10 8 / .82) 0 7px, rgb(90 25 15 / .82) 7px 14px); }
+.cutter.keep .mark { background: none; box-shadow: inset 0 3px var(--accent), inset 0 -3px var(--accent); }
+.gap { position: absolute; inset: 0 auto 0 0; background: rgb(12 14 13 / .72); }
 .handle { position: absolute; top: -4px; bottom: -4px; width: 16px; padding: 0; border: 0; border-radius: 5px; background: var(--accent); cursor: ew-resize; touch-action: none; }
 .handle::after { content: ''; position: absolute; inset: 35% 7px; border-radius: 1px; background: var(--on-accent); }
 .handle.start { right: 100%; border-radius: 5px 0 0 5px; }

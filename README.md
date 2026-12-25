@@ -68,7 +68,7 @@ The extension's window lists saves that stopped because you pressed **Pause**, t
 
 Move along the player's progress bar to see frames from the video. Each video has a sheet of 100 small pictures next to it (`[id].frames.jpg`), made when it is saved, or the first time it plays if it has none. On longer videos, a closer picture is read from the video itself when the pointer rests. This needs a browser with WebCodecs and a format it can decode; without that you only see the time. Keys: space or K plays and pauses, the arrows skip 5 seconds, M mutes and F fills the screen.
 
-To remove parts of a video, open it and press **Cut**. Mark the sections, play it to check, then save the result as a new video or in place of the original. What stays is copied, not converted, so it keeps its quality. For that reason a section can only end where a complete frame begins, usually every few seconds; the editor moves the end there and shows it.
+To remove parts of a video, open it and press **Cut**. Mark one or more sections, play it to check, then save the result as a new video or in place of the original. To save only certain sections instead, choose **Save sections**: each becomes a video of its own, or all of them together become one. What stays is copied, not converted, so it keeps its quality. For that reason a removed section can only end, and a saved one only begin, where a complete frame is, usually every few seconds; the editor moves it there and shows it.
 
 Videos are stored as they are, without conversion. A few unusual formats may not play in every browser, but can still be downloaded.
 

@@ -518,6 +518,96 @@ try {
       await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === 4, 8000);
     });
 
+    await step('saves several sections, apart or as one video', async () => {
+      const name = 'Harbour at dawn, long take';
+      const js = (code, ...args) => driver.executeScript(code, ...args);
+      const edges = () => js("return [...document.querySelectorAll('.cut input')].map((i) => i.value)");
+      const become = async (...wanted) => driver.wait(async () => String(await edges()) === String(wanted), 5000).catch(async () => { throw new Error(`wanted ${wanted}, saw ${await edges()}`); });
+      const write = async (i, value) => { const el = (await driver.findElements(By.css('.cut input')))[i]; await js('arguments[0].select()', el); await el.sendKeys(value, Key.ENTER); };
+      const titles = () => js("return [...document.querySelectorAll('.card h3')].map((e) => e.textContent)");
+      const edit = async (title) => {
+        const player = await open(title);
+        await driver.wait(() => js('return arguments[0].readyState > 1', player), 8000);
+        await js('arguments[0].muted = true; arguments[0].pause(); arguments[0].currentTime = 0', player);
+        await (await button('Cut')).click();
+        return player;
+      };
+      const lengthOf = async (title) => { const v = await open(title); await driver.wait(() => js('return arguments[0].readyState > 0', v), 8000); return js('return arguments[0].duration', v); };
+      const finished = async (...all) => { await driver.get(`${home}#/activity`); for (const t of all) await driver.wait(until.elementLocated(By.xpath(`//a[text()='${t}']`)), 20_000, `${t} was not saved`); await driver.get(home); };
+
+      // Removing two sections at once.
+      let player = await edit(name);
+      await (await button('Remove a section')).click();
+      await become('0:00.0', '0:02.0');
+      await js('arguments[0].currentTime = 3', player);
+      await (await button('Remove another section')).click();
+      await become('0:00.0', '0:02.0', '0:03.0', '0:04.0');
+      await text('0:03.0 removed. 0:03.0 stays');
+
+      // The same two as sections to save: now the start moves to a complete frame, and the end goes anywhere.
+      await (await button('Save sections')).click();
+      await become('0:00.0', '0:02.0', '0:02.0', '0:04.0');
+      await write(3, '4.5');
+      await become('0:00.0', '0:02.0', '0:02.0', '0:04.5');
+      await driver.findElement(By.css('.mark:last-child .handle.end')).sendKeys(Key.ARROW_RIGHT);
+      await become('0:00.0', '0:02.0', '0:02.0', '0:05.0');
+      await driver.switchTo().activeElement().sendKeys(Key.ARROW_LEFT);
+      await become('0:00.0', '0:02.0', '0:02.0', '0:04.5');
+      await text('2 sections, 0:04.5 together');
+      await (await driver.findElements(By.xpath("//button[text()='Play this section']")))[1].click();
+      await driver.wait(() => js('return !arguments[0].paused', player), 3000);
+      await driver.wait(() => js('return arguments[0].paused', player), 8000);
+      const at = await js('return arguments[0].currentTime', player);
+      assert.ok(at >= 4.5 && at < 4.9, `stopped at ${at}`);
+      await js("document.querySelector('.cutter').scrollIntoView()");
+      await shot('sections');
+      await (await button('Save 2 sections')).click();
+      await text(`“${name} (0:00 to 0:02)”`);
+      await shot('sections-save');
+      await driver.findElement(By.css('dialog .main')).click();
+      const apart = [`${name} (0:00 to 0:02)`, `${name} (0:02 to 0:05)`];
+      await finished(...apart);
+      assert.ok(Math.abs(await lengthOf(apart[0]) - 2) < 0.15);
+      assert.ok(Math.abs(await lengthOf(apart[1]) - 2.5) < 0.15);
+      await driver.get(home);
+      assert.equal((await titles()).length, 6);
+
+      // Joined into one, then that one split again and deleted once both halves are stored.
+      player = await edit(name);
+      await (await button('Save sections')).click();
+      await (await button('Mark a section')).click();
+      await become('0:00.0', '0:02.0');
+      await js('arguments[0].currentTime = 4', player);
+      await (await button('Mark another section')).click();
+      await become('0:00.0', '0:02.0', '0:04.0', '0:06.0');
+      await (await button('Save 2 sections')).click();
+      await driver.findElement(By.xpath("//dialog//option[starts-with(text(),'One video')]")).click();
+      assert.equal(await driver.findElement(By.css('dialog [name=title]')).getAttribute('value'), `${name} (cut)`);
+      await driver.findElement(By.css('dialog .main')).click();
+      await finished(`${name} (cut)`);
+      assert.ok(Math.abs(await lengthOf(`${name} (cut)`) - 4) < 0.15);
+      await driver.get(home);
+      player = await edit(`${name} (cut)`);
+      await (await button('Save sections')).click();
+      await (await button('Mark a section')).click();
+      await become('0:00.0', '0:02.0');
+      await js('arguments[0].currentTime = 2', player);
+      await (await button('Mark another section')).click();
+      await driver.wait(async () => (await edges()).length === 4, 5000);
+      await (await button('Save 2 sections')).click();
+      await driver.findElement(By.xpath("//dialog//option[starts-with(text(),'Delete it')]")).click();
+      await fill({ title: 'Half' });
+      await driver.findElement(By.css('dialog .main')).click();
+      await finished('Half (0:00 to 0:02)', 'Half (0:02 to 0:04)');
+      await driver.wait(async () => { const all = await titles(); return all.length === 8 && !all.includes(`${name} (cut)`); }, 8000).catch(async () => { throw new Error(`gallery shows ${await titles()}`); });
+      for (const [i, title] of [...apart, 'Half (0:00 to 0:02)', 'Half (0:02 to 0:04)'].entries()) {
+        await open(title);
+        await (await button('Delete')).click();
+        await (await button('Delete video')).click();
+        await driver.wait(async () => (await titles()).length === 7 - i, 8000);
+      }
+    });
+
     await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {
       await open('Street concert');
       await (await button('Edit details')).click();

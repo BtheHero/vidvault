@@ -232,7 +232,7 @@ async function videoPage(holder, id) {
     tools.replaceChildren(openCutter({
       player, frames: () => frames, video, accounts: library.accounts, nameOf, signal: stop.signal,
       source: sourceOf(playing.account, playing.copy, video, stop.signal),
-      save: (parts, choices) => { startCut({ ...video, duration: video.duration || player.duration }, parts, choices); toast('Cutting. Follow it under Activity.'); },
+      save: (videos, choices) => { startCuts({ ...video, duration: video.duration || player.duration }, videos, choices); toast('Cutting. Follow it under Activity.'); },
       close: () => { cutting = false; draw(); },
     }));
     draw();
@@ -341,8 +341,16 @@ const startCopy = (video, to, from) => queue.add(video.title, 'copy', async ({ s
 
 const sourceOf = (account, copy, video, signal) => ({ size: video.size, read: (start, end) => driverFor(account).read(copy.file, { start, end: end - 1, signal }) });
 
-/** Makes a new video from the parts of a stored one that stay. The original only goes once the new one is stored. */
-const startCut = (video, parts, { title, choice, replace }) => queue.add(title, 'cut', async ({ signal, onStage }) => {
+/** Makes one or more new videos ({ title, parts }) from parts of a stored one. The original only goes once all of them are stored. */
+function startCuts(video, videos, { choice, replace }) {
+  let left = videos.length;
+  const onSaved = async () => {
+    if (--left || !replace) return;
+    try { for (const copy of video.copies) await removeCopy(library.accounts, video, copy); } catch (err) { toast(`Everything is saved, but the original could not be deleted: ${err.message}`); }
+  };
+  for (const { title, parts } of videos) startCut(video, parts, { title, choice, onSaved });
+}
+const startCut = (video, parts, { title, choice, onSaved }) => queue.add(title, 'cut', async ({ signal, onStage }) => {
   const total = parts.reduce((sum, p) => sum + p.end - p.start, 0);
   const size = video.size * (total / video.duration);
   let made;
@@ -367,9 +375,7 @@ const startCut = (video, parts, { title, choice, replace }) => queue.add(title, 
     const pictures = await makePictures(blob, known.duration, { signal, onStage });
     const { description, tags, favorite, pageUrl } = video;
     const saved = await addVideo({ accounts: library.accounts, choice, blob, ...pictures, signal, onStage, details: { description, tags, favorite, pageUrl, ...details, title, ext: made.ext } });
-    if (replace) {
-      try { for (const copy of video.copies) await removeCopy(library.accounts, video, copy); } catch (err) { toast(`The cut video is saved, but the original could not be deleted: ${err.message}`); }
-    }
+    await onSaved();
     return saved;
   } finally { await made.temp.remove(); }
 });
