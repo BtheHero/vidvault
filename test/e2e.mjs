@@ -1,14 +1,15 @@
 /*
  * Drives a real Firefox with the extension installed against the real site, with local stand-ins for the clouds.
  * Needs Firefox, geckodriver and ffmpeg. Set FIREFOX_BIN and GECKODRIVER if they are not on PATH, and
- * SHOTS=<folder> to keep screenshots. Pass "extension" or "gallery" to run one half.
+ * SHOTS=<folder> to keep screenshots. Pass "extension", "images" or "gallery" to run one part.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Builder, By, Key, until } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
-import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
+import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
 
 const UUID = '7b0c5f0e-6a53-4e0d-9d1b-0c6f3f6d1a11';
 const EXT = `moz-extension://${UUID}`;
@@ -33,6 +34,12 @@ const pages = {
   '/inner': html('Inner', hls('split')),
   '/linked': html('Page behind a link', '<meta property="og:video" content="/clip.mkv">'),
   '/crawl': html('Slow site', '<video src="/slow.mp4" preload="metadata" muted></video>'),
+  '/images': html('Holiday pictures', `<img src="/small.jpg" srcset="/small.jpg 400w, /photo.jpg 1600w" sizes="400px" alt="The old harbour" width=400>
+    <a href="/photo.jpg"><img src="/moving.gif" width=320></a><img id=made width=250><img src="/small.jpg?icon" style="width:20px">
+    <a id=toimage href="/graphic.png">Graphic</a><script>fetch("/graphic.png").then(r=>r.blob()).then(b=>{made.src=URL.createObjectURL(b)})</script>
+    <div style="position:relative;width:300px;height:200px"><img src="/modern.webp" alt="Under a layer" width=300 height=200><div id=layer style="position:absolute;inset:0"></div></div>`),
+  '/plain': html('Plain file', '<video src="/clip.mp4" preload="auto" muted></video>'),
+  '/elsewhere': html('From another site', '<div style="position:relative;width:640px"><video muted preload="auto"></video><a href="/empty" id=layer style="position:absolute;inset:0"></a></div><script>document.querySelector("video").src=`http://localhost:${location.port}/clip.mp4`</script>'),
   '/empty': html('Nothing here', '<p>Text</p>'),
 };
 fs.copyFileSync(path.join(samples, 'clip.mp4'), path.join(samples, 'whole.mp4'));
@@ -66,8 +73,9 @@ const web = await listen((req, res) => {
   return serveFile(req, res, path.join(samples, path.basename(pathname)));
 });
 
-const [mega, google, s3] = await Promise.all([fakeMega(), fakeGoogle(), fakeS3()]);
-const endpoints = { ...google.endpoints, mega: `${mega.url}/` };
+const [mega, google, s3, dropbox] = await Promise.all([fakeMega(), fakeGoogle(), fakeS3(), fakeDropbox()]);
+dropbox.state.ranges = !process.env.DARK; // both ways of reading parts of a file
+const endpoints = { ...google.endpoints, ...dropbox.endpoints, mega: `${mega.url}/` };
 // Browsers slow down timers started by other timers, so one started by an answer from the network can overtake them.
 // That made uploads to MEGA hang now and then. This page saves videos while it also reads the library, over and over.
 const again = `<!doctype html><script type="module">
@@ -98,9 +106,16 @@ const extension = path.join(tmp('extension'), 'extension');
 fs.cpSync(path.join(repo, 'extension'), extension, { recursive: true });
 fs.writeFileSync(path.join(extension, 'shared/lib/endpoints.js'), `export default ${JSON.stringify(endpoints)}`);
 
+// The real window reports how much room it has and needs, whenever that changes.
+fs.appendFileSync(path.join(extension, 'popup.js'), `
+if (!wanted) document.querySelector('.stack').append(el('p', { style: 'height:500px', textContent: 'Long enough to need a scrollbar.' }));
+if (!wanted) setInterval(() => { const e = document.documentElement, b = document.body; const now = { needs: e.scrollWidth, room: e.clientWidth, inner: b.scrollWidth, innerRoom: b.clientWidth, scrolls: b.scrollHeight > b.clientHeight };
+  window.log = window.log ?? []; if (JSON.stringify(window.log.at(-1)) !== JSON.stringify(now)) { window.log.push(now); browser.storage.local.set({ measured: window.log }); } }, 200);`);
+
 const downloads = tmp('downloads');
 const options = new firefox.Options().addArguments('-headless', '--width=1280', '--height=860')
   .setPreference('extensions.webextensions.uuids', JSON.stringify({ 'save-to-vidvault@vidvault.local': UUID }))
+  .setPreference('widget.gtk.overlay-scrollbars.enabled', false).setPreference('ui.useOverlayScrollbars', 0) // take up room, as on Windows
   .setPreference('network.proxy.type', 0)
   .setPreference('browser.download.folderList', 2).setPreference('browser.download.dir', downloads)
   .setPreference('layout.css.prefers-color-scheme.content-override', process.env.DARK ? 0 : 1);
@@ -166,6 +181,9 @@ const connectBucket = async () => {
 
 try {
   if (only !== 'gallery') {
+    // Two parts that can run side by side. Both begin by connecting the extension.
+    const saveStep = (...args) => (only === 'images' ? null : step(...args));
+    const imageStep = (...args) => (only === 'extension' ? null : step(...args));
     await driver.installAddon(extension, true);
     await sleep(1000);
     const [first] = await driver.getAllWindowHandles();
@@ -186,7 +204,7 @@ try {
       await text('The extension is connected to this gallery');
     });
 
-    await step('button on a player saves a stream', async () => {
+    await saveStep('button on a player saves a stream', async () => {
       await driver.get(`${web.url}/hls`);
       await sleep(1500);
       const box = await driver.findElement(By.css('video')).getRect();
@@ -198,7 +216,7 @@ try {
       await withPopup(() => saved({ title: 'Streaming player', page: '/hls' }));
     });
 
-    await step('popup lists the master playlist only, and saves it', async () => {
+    await saveStep('popup lists the master playlist only, and saves it', async () => {
       await withPopup(async () => {
         const files = await driver.findElements(By.css('#files .item .clip:first-child'));
         assert.deepEqual(await Promise.all(files.map((f) => f.getText())), ['master.m3u8']);
@@ -213,14 +231,14 @@ try {
       ['/file', 'Plain file', '#videos', 'webm'], ['/locked', 'Encrypted pieces', '#videos'], ['/framed', 'Framed player', '#videos'], ['/memory', 'Built in memory', '#videos', 'webm'],
       ['/dash1', 'Dash timeline', '#files'], ['/dash2', 'Dash numbers', '#files'], ['/dash3', 'Dash files', '#files'],
     ]) {
-      await step(`saves: ${title}`, async () => {
+      await saveStep(`saves: ${title}`, async () => {
         await driver.get(web.url + page);
         await sleep(1500);
         await withPopup(async () => { await pressSave(where); await saved({ title, ext, page }); });
       });
     }
 
-    await step('saves only a section, and another one after it', async () => {
+    await saveStep('saves only a section, and another one after it', async () => {
       await driver.get(`${web.url}/hls`);
       await sleep(1500);
       const arrives = async (title, seconds) => {
@@ -260,7 +278,7 @@ try {
       }
     });
 
-    await step('shows size, speed and time left while it works', async () => {
+    await saveStep('shows size, speed and time left while it works', async () => {
       await driver.get(`${web.url}/crawl`);
       await sleep(1000);
       await withPopup(async () => {
@@ -276,7 +294,7 @@ try {
     const rowShows = (pattern, ms = 8000) => driver.wait(async () => pattern.test(await row()), ms).catch(async () => { throw new Error(`wanted ${pattern}, saw: ${await row()}`); });
     const pressRow = async (label) => (await driver.wait(until.elementLocated(By.xpath(`//*[@id='jobs']/div[1]//button[text()='${label}']`)), 5000)).click();
 
-    await step('pauses, survives a restart of the extension and resumes', async () => {
+    await saveStep('pauses, survives a restart of the extension and resumes', async () => {
       await driver.get(`${web.url}/crawl`);
       await sleep(1000);
       const main = await driver.getWindowHandle();
@@ -303,7 +321,7 @@ try {
       });
     });
 
-    await step('continues through a new link when the old one expired, and forgets a removed one', async () => {
+    await saveStep('continues through a new link when the old one expired, and forgets a removed one', async () => {
       await driver.get(`${web.url}/visit`);
       await sleep(1000);
       await withPopup(async () => {
@@ -336,19 +354,135 @@ try {
       });
     });
 
-    await step('a link sent from the gallery, to a page with an MKV in it', async () => {
+    await saveStep('a link sent from the gallery, to a page with an MKV in it', async () => {
       await driver.get(home);
-      await (await button('Add video')).click();
+      await (await button('Add')).click();
       await fill({ url: `${web.url}/linked` });
       await shot('add');
-      await (await button('Save video')).click();
+      await (await button('Save')).click();
       await text('Sent to the extension');
       await withPopup(() => saved({ title: 'linked', page: '/linked' }));
       // The open gallery hears about it without a reload.
       await driver.wait(until.elementLocated(By.xpath("//h3[text()='linked']")), 8000);
     });
 
-    await step('changing storage on the site reaches the extension, and other sites cannot do that', async () => {
+    /** Waits until everything is done, then returns what arrived for the newest saves, newest first. */
+    async function images(count) {
+      const jobs = await driver.wait(async () => { const all = (await inExtension("{ type: 'state', tabId: 0 }")).value.jobs.slice(0, count); const bad = all.find((j) => j.status === 'error'); if (bad) throw new Error(bad.error); return all.every((j) => j.status === 'done') && all; }, 15_000);
+      const index = JSON.parse(s3.objects.get('vidvault/vidvault-index.json').data).videos;
+      return jobs.map((j) => {
+        const [key, file] = [...s3.objects].find(([k]) => new RegExp(`[^/]\\[${j.videoId}\\]\\.`).test(k));
+        assert.ok(s3.objects.get(`vidvault/[${j.videoId}].jpg`)?.data.length > 500, 'no thumbnail');
+        return { title: index[j.videoId].title, size: `${index[j.videoId].width}x${index[j.videoId].height}`, ext: key.split('.').at(-1), bytes: file.data.length };
+      });
+    }
+    const sizeOf = (name) => fs.statSync(path.join(samples, name)).size;
+
+    /** Right-clicks and chooses an entry of the extension. */
+    const choose = async (element, label) => {
+      await driver.actions().contextClick(element).perform();
+      await driver.setContext(firefox.Context.CHROME);
+      try {
+        const outcome = await driver.executeAsyncScript(`const [label, done] = arguments; const menu = document.getElementById('contentAreaContextMenu'); let tries = 0;
+          const look = () => { const all = [...menu.querySelectorAll('menuitem')].filter((i) => /VidVault/.test(i.label)); const item = all.find((i) => i.label === label); if (!item) { if (++tries > 40) { menu.hidePopup(); done('no such entry: ' + all.map((i) => i.label)); } else setTimeout(look, 50); return; }
+            setTimeout(() => { item.doCommand(); menu.hidePopup(); done('ok'); }, 700); }; look();`, label);
+        assert.equal(outcome, 'ok');
+      } finally { await driver.setContext(firefox.Context.CONTENT); }
+    };
+    /** Answers the window that asks for a name. name: null keeps the suggestion. Returns the suggestion. */
+    const nameIt = async (name = null, { cancel = false, picture = null } = {}) => {
+      const back = await driver.getWindowHandle();
+      const handle = await driver.wait(async () => { for (const h of await driver.getAllWindowHandles()) { await driver.switchTo().window(h); if (/name\.html/.test(await driver.getCurrentUrl())) return h; } await driver.switchTo().window(back); return false; }, 6000, 'no window asks for a name');
+      const field = await driver.findElement(By.id('title'));
+      const suggested = await driver.wait(() => field.getAttribute('value'), 4000);
+      await driver.wait(() => driver.executeScript('const i = document.getElementById("preview"); return i.complete && i.naturalWidth > 0'), 4000, 'no preview');
+      assert.ok(await driver.executeScript('return document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight && document.activeElement.id === "title"'), 'the window needs scrolling, or the name is not selected');
+      if (picture && shots) fs.writeFileSync(path.join(shots, `${picture}.png`), await driver.takeScreenshot(), 'base64');
+      if (name) await field.sendKeys(name); // the suggestion is selected, so typing replaces it
+      await field.sendKeys(cancel ? Key.ESCAPE : Key.ENTER);
+      await driver.wait(async () => !(await driver.getAllWindowHandles()).includes(handle), 5000, 'the window stays open');
+      await driver.switchTo().window(back);
+      return suggested;
+    };
+    const IMAGE = 'Save this image to VidVault';
+    const FRAME = 'Save this frame as an image to VidVault';
+
+    await imageStep('right-click saves images in the largest version, and a link to one', async () => {
+      await driver.get(`${web.url}/images`);
+      await sleep(800);
+      const names = [];
+      for (const [css, name] of [['img[alt="The old harbour"]', 'Boats at night'], ['a img'], ['#made'], ['#layer']]) {
+        await choose(await driver.findElement(By.css(css)), IMAGE);
+        names.push(await nameIt(name, { picture: name && 'ext-name' }));
+      }
+      assert.equal(names[0], 'The old harbour');
+      await choose(await driver.findElement(By.id('made')), IMAGE);
+      await nameIt('Never saved', { cancel: true });
+      await choose(await driver.findElement(By.id('toimage')), 'Save video or image from this link to VidVault');
+      await nameIt();
+      await withPopup(async () => assert.deepEqual((await images(5)).map((g) => [g.title, g.size, g.ext, g.bytes]), [
+        ['graphic', '500x900', 'png', sizeOf('graphic.png')], ['Under a layer', '900x600', 'webp', sizeOf('modern.webp')], ['Holiday pictures', '500x900', 'png', sizeOf('graphic.png')],
+        ['Holiday pictures', '1600x1066', 'jpg', sizeOf('photo.jpg')], ['Boats at night', '1600x1066', 'jpg', sizeOf('photo.jpg')]]));
+    });
+
+    await imageStep('right-click saves a frame of a video, a stream and a video from another site', async () => {
+      const at = (seconds) => driver.executeAsyncScript('const [t, done] = arguments; const v = document.querySelector("video"); const go = () => { v.pause(); v.onseeked = () => setTimeout(done, 300); v.currentTime = t; }; if (v.readyState >= 2) go(); else { v.addEventListener("loadeddata", go, { once: true }); v.load?.call && v.readyState === 0 && v.networkState === 0 && v.load(); }', seconds);
+      // Colours differ a little between Firefox and ffmpeg, so this looks for the frame of the video that is most alike.
+      const pixels = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-vf', 'scale=64:36', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { cwd: samples });
+      const frames = pixels('clip.mp4');
+      const stored = (id) => [...s3.objects].find(([k]) => k.endsWith(`[${id}].jpg`) && !k.endsWith(`/[${id}].jpg`))[1].data;
+      const closest = (picture) => {
+        fs.writeFileSync(path.join(samples, 'frame'), picture);
+        const one = pixels('frame');
+        const off = Array.from({ length: frames.length / one.length }, (_, f) => one.reduce((sum, v, i) => sum + Math.abs(v - frames[f * one.length + i]), 0));
+        return off.indexOf(Math.min(...off));
+      };
+      for (const [page, title, selector] of [['/plain', 'Plain file', 'video'], ['/elsewhere', 'From another site', '#layer'], ['/hls', null, 'video']]) {
+        await driver.get(`${web.url}${page}`);
+        await sleep(1200);
+        await at(3.02);
+        const shown = closest(Buffer.from(await driver.findElement(By.css('video')).takeScreenshot(), 'base64'));
+        assert.ok(shown >= 69 && shown <= 72, `${page} shows frame ${shown}`); // 24 a second; streams can begin a few frames late
+        await choose(await driver.findElement(By.css(selector)), FRAME);
+        await nameIt();
+        await withPopup(async () => {
+          const [got] = await images(1);
+          const { id } = (await inExtension("{ type: 'state', tabId: 0 }")).value.jobs.map((j) => ({ id: j.videoId }))[0];
+          assert.equal(got.ext, 'jpg');
+          assert.match(got.title, /\(frame at 0:03\)$/);
+          if (title) assert.equal(got.title, `${title} (frame at 0:03)`);
+          assert.equal(closest(stored(id)), shown, page);
+        });
+      }
+    });
+
+    await saveStep('the window never needs scrolling sideways', async () => {
+      await driver.get(`${web.url}/hls`);
+      await sleep(1200);
+      await driver.setContext(firefox.Context.CHROME);
+      try {
+        const sizes = await driver.executeAsyncScript(`const done = arguments[0]; (async () => {
+          const policy = WebExtensionPolicy.getByID('save-to-vidvault@vidvault.local');
+          const button = document.getElementById('save-to-vidvault_vidvault_local-browser-action') ?? document.getElementById('save-to-vidvault_vidvault_local-BAP');
+          const { browserActionFor } = ChromeUtils.importESModule('resource://gre/modules/ExtensionParent.sys.mjs').ExtensionParent.apiManager.global;
+          browserActionFor(policy.extension).triggerAction(window);
+          let view; for (let i = 0; i < 100 && !(view = document.querySelector('.webextension-popup-browser')); i++) await new Promise((r) => setTimeout(r, 50));
+          await new Promise((r) => setTimeout(r, 2500));
+          view = document.querySelector('.webextension-popup-browser');
+          const { width, height } = view.getBoundingClientRect();
+          return { width, height };
+        })().then(done, (e) => done(String(e)));`);
+        console.log('     the window is', JSON.stringify(sizes));
+        assert.ok(sizes.width >= 380 && sizes.height > 200 && sizes.height <= 600, JSON.stringify(sizes));
+      } finally { await driver.setContext(firefox.Context.CONTENT); }
+      // The page inside it reports what it needs.
+      const seen = await driver.wait(async () => (await withPopup(() => driver.executeScript('return browser.storage.local.get("measured").then((x) => x.measured)'))), 5000);
+      console.log('     inside', JSON.stringify(seen));
+      assert.ok(seen.every((m) => m.needs <= m.room && m.inner <= m.innerRoom), JSON.stringify(seen));
+      assert.ok(seen.at(-1).scrolls, 'the list was not long enough to need a scrollbar');
+    });
+
+    await saveStep('changing storage on the site reaches the extension, and other sites cannot do that', async () => {
       await driver.get(`${home}#/storage`);
       await (await button('Edit')).click();
       await fill({ name: 'Renamed bucket' });
@@ -363,10 +497,10 @@ try {
     });
   }
 
-  if (only !== 'extension') {
-    await step('connects a bucket, MEGA and Google Drive', async () => {
+  if (!only || only === 'gallery') {
+    await step('connects a bucket, MEGA, Google Drive and Dropbox', async () => {
       await driver.get(home);
-      await text('Your videos, in your own cloud storage');
+      await text('Your videos and images, in your own cloud storage');
       await shot('welcome');
       await connectBucket();
       await (await driver.findElement(By.xpath("//div[@class='services']//b[text()='MEGA']"))).click();
@@ -380,6 +514,11 @@ try {
       await (await button('Continue to Google')).click();
       await text('Google Drive connected.');
       assert.equal(await driver.getCurrentUrl(), `${home}#/storage`);
+      await (await driver.findElement(By.xpath("//div[@class='services']//b[text()='Dropbox']"))).click();
+      await fill({ clientId: 'dropkey' });
+      await shot('connect-dropbox');
+      await (await button('Continue to Dropbox')).click();
+      await text('Dropbox connected.');
       await sleep(800);
       await shot('storage');
     });
@@ -390,10 +529,10 @@ try {
       for (const [name, ext, where] of list) {
         const file = path.join(samples, `${name}.${ext}`);
         fs.copyFileSync(path.join(samples, `clip.${ext}`), file);
-        await (await button('Add video')).click();
+        await (await button('Add')).click();
         await driver.findElement(By.css('dialog input[type=file]')).sendKeys(file);
         await driver.findElement(By.xpath(`//dialog//option[text()='${where}']`)).click();
-        await (await button('Save video')).click();
+        await (await button('Save')).click();
         await driver.wait(until.elementLocated(By.xpath(`//a[text()='${name}']`)), 20_000);
       }
       await shot('activity');
@@ -409,6 +548,64 @@ try {
       assert.ok(await driver.executeScript('return document.documentElement.scrollWidth <= innerWidth'), 'page scrolls sideways on a phone');
       await shot('gallery-narrow');
       await driver.manage().window().setRect({ width: 1280, height: 860 });
+    });
+
+    await step('stores images, filters and shows them', async () => {
+      const add = [['Evening hills', 'photo.jpg', 'Dropbox'], ['Chart', 'graphic.png', 'MEGA'], ['Teal circle', 'drawing.svg', 'Dropbox'], ['Loop', 'moving.gif', 'Google Drive']];
+      for (const [name, from, where] of add) {
+        const file = path.join(samples, `${name}${path.extname(from)}`);
+        fs.copyFileSync(path.join(samples, from), file);
+        await (await button('Add')).click();
+        await driver.findElement(By.css('dialog input[type=file]')).sendKeys(file);
+        await driver.findElement(By.xpath(`//dialog//option[text()='${where}']`)).click();
+        await (await button('Save')).click();
+        await driver.wait(until.elementLocated(By.xpath(`//a[text()='${name}']`)), 20_000);
+      }
+      await driver.get(home);
+      const titles = () => driver.executeScript("return [...document.querySelectorAll('.card h3')].map((e) => e.textContent)");
+      await driver.wait(async () => (await driver.findElements(By.css('.card img[src^=blob]'))).length === 8, 10_000);
+      await shot('gallery-images');
+      await (await button('Images')).click();
+      await driver.wait(async () => String(await titles()) === 'Loop,Teal circle,Chart,Evening hills', 5000);
+      await driver.findElement(By.xpath("//a[contains(@class,'card')][.//h3[text()='Teal circle']]")).click();
+      const shown = (title, width) => driver.wait(() => driver.executeScript(`const i = document.querySelector('.viewer img'); return document.querySelector('.watch h1')?.textContent === arguments[0] && i?.complete && i.naturalWidth === arguments[1]`, title, width), 8000, `${title} is not shown`);
+      await shown('Teal circle', 300);
+      assert.equal(await driver.executeScript('return window.hacked ?? null'), null);
+      assert.equal((await driver.findElements(By.xpath("//button[text()='Cut']"))).length, 0);
+      await driver.findElement(By.css('body')).sendKeys(Key.ARROW_RIGHT);
+      await shown('Chart', 500);
+      await driver.findElement(By.css('.viewer .next')).click();
+      await shown('Evening hills', 1600);
+      await shot('image');
+      await driver.manage().window().setRect({ width: 460, height: 860 });
+      await sleep(300);
+      assert.ok(await driver.executeScript('return document.documentElement.scrollWidth <= innerWidth'), 'the image page scrolls sideways on a phone');
+      await shot('image-narrow');
+      await driver.manage().window().setRect({ width: 1280, height: 860 });
+      await driver.findElement(By.css('.viewer .whole')).click();
+      await driver.wait(() => driver.executeScript('return !!document.fullscreenElement'), 4000);
+      await driver.findElement(By.css('body')).sendKeys(Key.ARROW_LEFT);
+      await shown('Chart', 500);
+      assert.ok(await driver.executeScript('return !!document.fullscreenElement'), 'the next image left full screen');
+      await shot('image-full');
+      await driver.findElement(By.css('.viewer .whole')).click();
+      await driver.wait(() => driver.executeScript('return !document.fullscreenElement'), 4000);
+      // To another storage, and away again.
+      await (await button('Copy or move')).click();
+      await driver.findElement(By.xpath("//dialog//option[text()='Dropbox']")).click();
+      await (await button('Start copying')).click();
+      await driver.wait(async () => [...dropbox.files.values()].filter((f) => /^(Chart )?\[.*(png|jpg)$/.test(f.name)).length >= 4, 10_000);
+      await driver.wait(async () => (await driver.findElements(By.css('.side .dot'))).length === 2, 8000);
+      for (const [name] of add) {
+        await driver.get(home);
+        await (await driver.wait(until.elementLocated(By.xpath(`//a[contains(@class,'card')][.//h3[text()='${name}']]`)), 8000)).click();
+        await (await button('Delete')).click();
+        await (await button('Delete image')).click();
+        await driver.wait(async () => driver.executeScript("return location.hash === '#/'"), 8000);
+      }
+      assert.deepEqual([...dropbox.files.values()].map((f) => f.name), ['vidvault-index.json']);
+      await driver.navigate().refresh();
+      await driver.wait(async () => (await titles()).length === 4, 8000);
     });
 
     const open = async (title) => { await driver.get(home); await (await driver.wait(until.elementLocated(By.xpath(`//a[contains(@class,'card')][.//h3[text()='${title}']]`)), 8000)).click(); return driver.wait(until.elementLocated(By.css('.watch video')), 5000); };
@@ -608,6 +805,26 @@ try {
       }
     });
 
+    await step('plays from Dropbox', async () => {
+      await open('Street concert');
+      await (await button('Copy or move')).click();
+      await driver.findElement(By.xpath("//dialog//option[text()='Dropbox']")).click();
+      await driver.findElement(By.xpath("//dialog//option[starts-with(text(),'Remove it from Google Drive')]")).click();
+      await (await button('Start copying')).click();
+      await driver.wait(async () => { await sleep(300); return driver.executeScript("return [...document.querySelectorAll('.side .line')].some((l) => l.textContent.startsWith('Dropbox')) && ![...document.querySelectorAll('.side .line')].some((l) => l.textContent.startsWith('Google'))"); }, 15_000);
+      const player = await open('Street concert');
+      await driver.wait(() => driver.executeScript('return arguments[0].readyState > 1', player), 10_000);
+      const at = await driver.executeAsyncScript('const [v, done] = arguments; v.muted = true; v.currentTime = 4; v.onseeked = () => { v.play(); setTimeout(() => done(v.currentTime), 800); };', player);
+      assert.ok(at > 4, String(at));
+      if (process.env.DARK) assert.ok(dropbox.state.links > 0);
+      await (await button('Copy or move')).click();
+      await driver.findElement(By.xpath("//dialog//option[text()='Google Drive']")).click();
+      await driver.findElement(By.xpath("//dialog//option[starts-with(text(),'Remove it from Dropbox')]")).click();
+      await (await button('Start copying')).click();
+      await driver.wait(async () => [...dropbox.files.values()].every((f) => !f.name.includes('Street')), 15_000);
+      await sleep(500);
+    });
+
     await step('edits, copies, falls back to the copy, downloads, searches and deletes', async () => {
       await open('Street concert');
       await (await button('Edit details')).click();
@@ -669,7 +886,7 @@ try {
   }
 } finally {
   await driver.quit();
-  for (const c of [web, site, mega, google, s3]) c.close();
+  for (const c of [web, site, mega, google, s3, dropbox]) c.close();
 }
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

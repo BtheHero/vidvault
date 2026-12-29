@@ -1,9 +1,10 @@
 import { act, ago, bytes, clock, confirmDialog, dialog, field, h, toast } from './ui.js';
-import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishGoogle, importAccounts, library, loadLibrary, quota, redirectUri } from './store.js';
+import { connect, copiesIn, disconnect, editAccount, exportAccounts, finishSignIn, importAccounts, library, loadLibrary, quota, redirectUri } from './store.js';
 import { withControls } from './controls.js';
 import { openForCutting, writeParts } from './lib/cut.js';
 import { openCutter } from './cutter.js';
 import { createFrames } from './frames.js';
+import { showImage } from './viewer.js';
 import { addVideo, copyVideo, removeCopy, saveDetails } from './lib/library.js';
 import { inspect, makePictures, prepare } from './lib/media.js';
 import { playable } from './lib/player.js';
@@ -14,7 +15,7 @@ import { fetchToTemp, sweepTemp } from './lib/temp.js';
 import { lazyThumb, thumbUrl } from './lib/thumbs.js';
 
 const root = document.getElementById('app');
-const filters = { q: '', tag: '', account: '', favorite: false, sort: 'newest' };
+const filters = { q: '', tag: '', account: '', kind: '', favorite: false, sort: 'newest' };
 let shell = null;
 let refresh = () => {}; // set by the open page, called when the library changes
 let leave = () => {}; // set by a page that has something to stop
@@ -22,6 +23,12 @@ let leave = () => {}; // set by a page that has something to stop
 const colorOf = (id) => `var(--s${1 + Math.max(0, library.accounts.findIndex((a) => a.id === id)) % 6})`;
 const nameOf = (id) => library.accounts.find((a) => a.id === id)?.name ?? 'Disconnected storage';
 const siteOf = (video) => { try { return new URL(video.pageUrl).hostname.replace(/^www\./, ''); } catch { return ''; } };
+/** "3 videos and 1 image" */
+const countOf = (items) => {
+  const images = items.filter((v) => v.kind === 'image').length;
+  const say = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  return images === items.length && images ? say(images, 'image') : say(items.length - images, 'video') + (images ? ` and ${say(images, 'image')}` : '');
+};
 const extensionHere = () => document.documentElement.hasAttribute('data-vidvault-extension');
 
 /* ---------- frame ---------- */
@@ -39,7 +46,7 @@ function renderShell() {
   root.replaceChildren(
     h('header', { className: 'top' },
       h('a', { className: 'brand', href: '#/' }, h('img', { src: 'icon.svg', alt: '' }), 'VidVault'),
-      search, nav, h('button', { className: 'btn main', onclick: openAdd }, 'Add video')),
+      search, nav, h('button', { className: 'btn main', onclick: openAdd }, 'Add')),
     main);
   shell = { main, nav, badge };
 }
@@ -87,6 +94,7 @@ const SORTS = {
 function matching() {
   const words = filters.q.toLowerCase().split(/\s+/).filter(Boolean);
   return library.videos.filter((v) => {
+    if (filters.kind && (v.kind === 'image') !== (filters.kind === 'image')) return false;
     if (filters.favorite && !v.favorite) return false;
     if (filters.tag && !v.tags.includes(filters.tag)) return false;
     if (filters.account && !v.copies.some((c) => c.accountId === filters.account)) return false;
@@ -113,7 +121,7 @@ function galleryPage(holder) {
     ribbon.replaceChildren(...holding.map((a) => {
       const used = a.videos.reduce((sum, v) => sum + v.size, 0);
       const button = h('button', {
-        color: colorOf(a.id), 'aria-pressed': String(filters.account === a.id), title: `${a.name}: ${a.videos.length} videos`,
+        color: colorOf(a.id), 'aria-pressed': String(filters.account === a.id), title: `${a.name}: ${countOf(a.videos)}`,
         onclick: () => set({ account: filters.account === a.id ? '' : a.id }),
       }, h('span', {}, a.name), h('span', { className: 'num' }, bytes(used)));
       button.style.flexGrow = used;
@@ -125,9 +133,12 @@ function galleryPage(holder) {
     const counts = new Map();
     for (const tag of library.videos.flatMap((v) => v.tags)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
     const tags = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([tag]) => tag);
-    const filtered = filters.q || filters.tag || filters.account || filters.favorite;
+    const filtered = filters.q || filters.tag || filters.account || filters.favorite || filters.kind;
     bar.hidden = !library.videos.length;
+    const images = library.videos.filter((v) => v.kind === 'image').length;
+    const only = (kind, text) => h('button', { className: 'chip', 'aria-pressed': String(filters.kind === kind), onclick: () => set({ kind: filters.kind === kind ? '' : kind }) }, text);
     bar.replaceChildren(
+      ...(filters.kind || (images && images < library.videos.length) ? [only('video', 'Videos'), only('image', 'Images')] : []),
       h('button', { className: 'chip', 'aria-pressed': String(filters.favorite), onclick: () => set({ favorite: !filters.favorite }) }, '★ Favourites'),
       ...tags.map((t) => h('button', { className: 'chip', 'aria-pressed': String(filters.tag === t), onclick: () => set({ tag: filters.tag === t ? '' : t }) }, t)),
       h('select', { 'aria-label': 'Sort', onchange: (e) => set({ sort: e.target.value }) },
@@ -141,13 +152,13 @@ function galleryPage(holder) {
     more.replaceChildren(...(videos.length > limit ? [h('button', { className: 'btn', style: 'margin:2rem auto 0', onclick: () => { limit += 60; refresh(); } }, `Show more (${videos.length - limit} left)`)] : []));
     if (videos.length) return;
     if (!library.videos.length && !library.loaded && library.accounts.length) grid.replaceChildren(h('p', { className: 'soft' }, 'Reading your storage…'));
-    else if (filtered && library.videos.length) grid.replaceChildren(h('div', { className: 'empty' }, h('h1', {}, 'Nothing matches'), h('div', {}, h('button', { className: 'btn', onclick: () => { document.querySelector('.search').value = ''; set({ q: '', tag: '', account: '', favorite: false }); } }, 'Clear filters'))));
-    else if (!library.accounts.length) grid.replaceChildren(h('div', { className: 'empty', style: 'grid-column:1/-1' }, h('h1', {}, 'Your videos, in your own cloud storage'),
-      h('p', { className: 'soft' }, 'Connect Google Drive, MEGA or a storage bucket. Videos you save go there, and play here on any device you connect.'),
+    else if (filtered && library.videos.length) grid.replaceChildren(h('div', { className: 'empty' }, h('h1', {}, 'Nothing matches'), h('div', {}, h('button', { className: 'btn', onclick: () => { document.querySelector('.search').value = ''; set({ q: '', tag: '', account: '', kind: '', favorite: false }); } }, 'Clear filters'))));
+    else if (!library.accounts.length) grid.replaceChildren(h('div', { className: 'empty', style: 'grid-column:1/-1' }, h('h1', {}, 'Your videos and images, in your own cloud storage'),
+      h('p', { className: 'soft' }, 'Connect Google Drive, Dropbox, MEGA or a storage bucket. What you save goes there, and opens here on any device you connect.'),
       h('div', { className: 'row' }, h('a', { className: 'btn main', href: '#/storage' }, 'Connect storage'), h('button', { className: 'btn', onclick: openImport }, 'I have a transfer code'))));
-    else grid.replaceChildren(h('div', { className: 'empty', style: 'grid-column:1/-1' }, h('h1', {}, 'No videos yet'),
-      h('p', { className: 'soft' }, 'Upload a file, or add the Firefox extension to save videos while you browse.'),
-      h('div', { className: 'row' }, h('button', { className: 'btn main', onclick: openAdd }, 'Add video'), h('a', { className: 'btn', href: '#/extension' }, 'Get the extension'))));
+    else grid.replaceChildren(h('div', { className: 'empty', style: 'grid-column:1/-1' }, h('h1', {}, 'Nothing here yet'),
+      h('p', { className: 'soft' }, 'Upload a file, or add the Firefox extension to save videos and images while you browse.'),
+      h('div', { className: 'row' }, h('button', { className: 'btn main', onclick: openAdd }, 'Add files'), h('a', { className: 'btn', href: '#/extension' }, 'Get the extension'))));
   };
   refresh();
 }
@@ -158,8 +169,9 @@ async function videoPage(holder, id) {
   const find = () => library.videos.find((v) => v.id === id);
   if (!find()) await loadLibrary();
   let video = find();
-  if (!video) throw new Error(library.problems.size ? 'This video could not be found. Some of your storage cannot be reached right now.' : 'This video is no longer in your storage.');
+  if (!video) throw new Error(library.problems.size ? 'This could not be found. Some of your storage cannot be reached right now.' : 'This is no longer in your storage.');
   document.title = `${video.title} · VidVault`;
+  const image = video.kind === 'image';
   const about = h('div', { className: 'about' });
   const tools = h('div');
   let cutting = false;
@@ -170,8 +182,15 @@ async function videoPage(holder, id) {
   const player = h('video', { autoplay: true, playsInline: true });
   const stop = new AbortController();
   let frames = null;
-  holder.append(h('div', { className: 'watch' }, h('div', {}, withControls(player, { frames: () => frames, length: video.duration, signal: stop.signal }), tools, h('div', { className: 'about' }, note, about)), side));
-  thumbUrl(library.accounts, video).then((src) => { if (src) player.poster = src; });
+  // The images around this one, in the order of the gallery.
+  let row = image ? matching().filter((v) => v.kind === 'image') : [];
+  if (!row.some((v) => v.id === id)) row = library.videos.filter((v) => v.kind === 'image').sort(SORTS[filters.sort][1]); // the filters hide this one
+  const place = row.findIndex((v) => v.id === id);
+  const go = (step) => { if (row[place + step]) location.replace(`#/v/${row[place + step].id}`); };
+  const screen = image ? showImage(video, { accounts: library.accounts, signal: stop.signal, say, go, near: { before: row[place - 1], after: row[place + 1] } })
+    : withControls(player, { frames: () => frames, length: video.duration, signal: stop.signal });
+  holder.append(h('div', { className: 'watch' }, h('div', {}, screen, tools, h('div', { className: 'about' }, note, about)), side));
+  if (!image) thumbUrl(library.accounts, video).then((src) => { if (src) player.poster = src; });
 
   // Try each copy until one plays, and carry on from the same moment.
   let release = () => {};
@@ -201,7 +220,7 @@ async function videoPage(holder, id) {
       if (at) player.currentTime = at;
     } catch (err) { reason = err; await play(rest, at); }
   }
-  play(video.copies);
+  if (!image) play(video.copies);
 
   const patch = async (change) => {
     const next = { ...video, ...change, updatedAt: Date.now() };
@@ -250,7 +269,7 @@ async function videoPage(holder, id) {
     field('Copy to', { name: 'to', options: free.map((a) => h('option', { value: a.id }, a.name)) }),
     field('Afterwards', { name: 'from', options: [h('option', { value: '' }, 'Keep every copy'), ...video.copies.map((c) => h('option', { value: c.accountId }, `Remove it from ${nameOf(c.accountId)}`))] }),
     h('div', { className: 'row end' }, h('button', { type: 'button', className: 'btn', onclick: close }, 'Cancel'), h('button', { className: 'btn main' }, 'Start copying')))
-      : h('div', { className: 'stack' }, h('p', {}, 'Every connected storage already has this video.'), h('div', { className: 'row end' }, h('a', { className: 'btn main', href: '#/storage', onclick: close }, 'Connect more storage')))));
+      : h('div', { className: 'stack' }, h('p', {}, `Every connected storage already has this ${image ? 'image' : 'video'}.`), h('div', { className: 'row end' }, h('a', { className: 'btn main', href: '#/storage', onclick: close }, 'Connect more storage')))));
   }
 
   function draw() {
@@ -259,15 +278,15 @@ async function videoPage(holder, id) {
       h('div', { className: 'row' },
         h('button', { className: 'btn', 'aria-pressed': String(video.favorite), onclick: act(() => patch({ favorite: !video.favorite })) }, video.favorite ? '★ Favourite' : '☆ Favourite'),
         h('button', { className: 'btn', onclick: edit }, 'Edit details'),
-        h('button', { className: 'btn', 'aria-pressed': String(cutting), onclick: cut }, 'Cut'),
+        !image && h('button', { className: 'btn', 'aria-pressed': String(cutting), onclick: cut }, 'Cut'),
         h('button', { className: 'btn', onclick: act(() => download(video)) }, 'Download'),
         h('button', {
-          className: 'btn bad', onclick: () => confirmDialog('Delete this video?', `The file is also deleted from ${video.copies.map((c) => nameOf(c.accountId)).join(' and ')}. This cannot be undone.`, 'Delete video',
+          className: 'btn bad', onclick: () => confirmDialog(`Delete this ${image ? 'image' : 'video'}?`, `The file is also deleted from ${video.copies.map((c) => nameOf(c.accountId)).join(' and ')}. This cannot be undone.`, image ? 'Delete image' : 'Delete video',
             async () => {
               leave();
               for (const copy of video.copies) await removeCopy(library.accounts, video, copy);
               library.videos = library.videos.filter((v) => v.id !== id);
-              location.hash = '#/'; toast('Video deleted.');
+              location.hash = '#/'; toast(image ? 'Image deleted.' : 'Video deleted.');
               loadLibrary();
             }),
         }, 'Delete')),
@@ -283,7 +302,7 @@ async function videoPage(holder, id) {
           }, 'Remove')))),
         h('div', {}, h('button', { className: 'btn', onclick: addCopy }, 'Copy or move'))),
       h('section', {}, h('h2', {}, 'Details'), h('div', {},
-        [['Length', clock(video.duration)], ['Picture', video.width && `${video.width} × ${video.height}`], ['Size', bytes(video.size)], ['Saved', video.createdAt && new Date(video.createdAt).toLocaleString()]]
+        [['Length', clock(video.duration)], [image ? 'Dimensions' : 'Picture', video.width && `${video.width} × ${video.height}`], ['Size', bytes(video.size)], ['Saved', video.createdAt && new Date(video.createdAt).toLocaleString()]]
           .filter(([, v]) => v).map(([k, v]) => h('div', { className: 'line' }, h('span', { className: 'soft grow' }, k), h('span', { className: 'num' }, v))),
         video.pageUrl && /^https?:/.test(video.pageUrl) && h('div', { className: 'line' }, h('span', { className: 'soft grow' }, 'Source'), h('a', { href: video.pageUrl, target: '_blank', rel: 'noopener noreferrer' }, siteOf(video))))));
   }
@@ -404,11 +423,11 @@ async function download(video) {
 
 function openAdd() {
   if (!library.accounts.length) { location.hash = '#/storage'; toast('Connect storage first, so there is somewhere to put it.'); return; }
-  dialog('Add video', (close) => {
+  dialog('Add videos or images', (close) => {
     let files = [];
-    const list = h('span', {}, 'Drop video files here, or choose them');
-    const pick = (chosen) => { files = [...chosen]; list.textContent = files.length ? files.map((f) => f.name).join(', ') : 'Drop video files here, or choose them'; };
-    const input = h('input', { type: 'file', accept: 'video/*,.mkv', multiple: true, hidden: true, onchange: () => pick(input.files) });
+    const list = h('span', {}, 'Drop videos or images here, or choose them');
+    const pick = (chosen) => { files = [...chosen]; list.textContent = files.length ? files.map((f) => f.name).join(', ') : 'Drop videos or images here, or choose them'; };
+    const input = h('input', { type: 'file', accept: 'video/*,image/*,.mkv,.heic', multiple: true, hidden: true, onchange: () => pick(input.files) });
     const drop = h('label', {
       className: 'drop', tabIndex: 0,
       onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } },
@@ -417,7 +436,7 @@ function openAdd() {
     }, input, list);
     const target = field('Store in', { name: 'account', options: [h('option', { value: 'auto' }, 'Automatic (most free space)'), ...library.accounts.map((a) => h('option', { value: a.id }, a.name))] });
     // Sites do not let other websites read their files, so links are handled by the extension.
-    const url = extensionHere() ? field('Link to a video or a page with one', { type: 'url', name: 'url', placeholder: 'https://' }, 'Downloaded by the extension. Follow it in the extension’s window.')
+    const url = extensionHere() ? field('Link to a video or image, or a page with a video', { type: 'url', name: 'url', placeholder: 'https://' }, 'Downloaded by the extension. Follow it in the extension’s window.')
       : h('p', { className: 'hint' }, 'To save from a link, ', h('a', { href: '#/extension', onclick: close }, 'connect the Firefox extension'), '.');
     return h('form', {
       onsubmit: act(async (e) => {
@@ -428,7 +447,7 @@ function openAdd() {
         close();
         if (files.length) location.hash = '#/activity'; else toast('Sent to the extension.');
       }),
-    }, drop, url, target, h('div', { className: 'row end' }, h('button', { type: 'button', className: 'btn', onclick: close }, 'Cancel'), h('button', { className: 'btn main' }, 'Save video')));
+    }, drop, url, target, h('div', { className: 'row end' }, h('button', { type: 'button', className: 'btn', onclick: close }, 'Cancel'), h('button', { className: 'btn main' }, 'Save')));
   });
 }
 
@@ -440,7 +459,7 @@ function activityPage(holder) {
   const list = h('div');
   const clear = h('button', { className: 'btn', onclick: () => queue.clear() }, 'Clear finished');
   holder.append(h('div', { className: 'stack' }, h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Activity'), clear),
-    h('p', { className: 'soft' }, 'Uploads, copies, cuts and downloads made on this page. Keep the tab open until they finish. Videos saved by the extension are listed in its own window.'), list));
+    h('p', { className: 'soft' }, 'Uploads, copies, cuts and downloads made on this page. Keep the tab open until they finish. What the extension saves is listed in its own window.'), list));
   const DONE = { save: 'Saved', copy: 'Copied', download: 'Downloaded', cut: 'Cut and saved' };
   const rows = new Map(); // job id -> the parts that change while it runs
   const build = (j) => {
@@ -484,8 +503,8 @@ const GB = 1024 ** 3;
 const limitField = (value) => field('Space limit in GB (optional)', { type: 'number', name: 'limit', min: 1, step: 'any', value: value ? value / GB : '' }, 'VidVault will not store more than this here.');
 const readLimit = (data) => (data.get('limit') ? Math.round(Number(data.get('limit')) * GB) : null);
 
-// One Google registration works for several Google accounts.
-const knownClient = () => library.accounts.find((a) => a.type === 'gdrive')?.config ?? {};
+// One registration works for several accounts of the same service.
+const knownClient = (type) => library.accounts.find((a) => a.type === type)?.config ?? {};
 
 const CONNECT = {
   gdrive: () => ({
@@ -496,9 +515,21 @@ const CONNECT = {
         h('li', {}, 'Set up the OAuth consent screen as External, then publish the app. While it is in testing, Google signs you out every 7 days.'),
         h('li', {}, 'Under Credentials, create an OAuth client ID of type Web application with this redirect address:', h('span', { className: 'code' }, redirectUri()))),
       h('p', { className: 'hint' }, 'VidVault can only see files it creates, not the rest of your Drive.')),
-    fields: [field('Client ID', { name: 'clientId', required: true, value: knownClient().clientId ?? '' }),
-      field('Client secret', { name: 'clientSecret', type: 'password', required: true, autocomplete: 'off', value: knownClient().clientSecret ?? '' })],
+    fields: [field('Client ID', { name: 'clientId', required: true, value: knownClient('gdrive').clientId ?? '' }),
+      field('Client secret', { name: 'clientSecret', type: 'password', required: true, autocomplete: 'off', value: knownClient('gdrive').clientSecret ?? '' })],
     button: 'Continue to Google',
+  }),
+  dropbox: () => ({
+    intro: h('div', { className: 'stack' },
+      h('p', {}, 'Dropbox needs you to register your site once. It is free:'),
+      h('ol', { className: 'steps' },
+        h('li', {}, 'Open the ', h('a', { href: 'https://www.dropbox.com/developers/apps/create', target: '_blank', rel: 'noopener' }, 'Dropbox App Console'), ' and choose Scoped access, then App folder. Give the app any name that is still free.'),
+        h('li', {}, 'On the Permissions tab, tick ', h('b', {}, 'account_info.read, files.metadata.read, files.content.read'), ' and ', h('b', {}, 'files.content.write'), '. Press Submit.'),
+        h('li', {}, 'On the Settings tab, add this address under Redirect URIs:', h('span', { className: 'code' }, redirectUri())),
+        h('li', {}, 'Copy the App key from the Settings tab. The secret is not needed.')),
+      h('p', { className: 'hint' }, 'VidVault gets a folder of its own under Apps, and cannot see the rest of your Dropbox.')),
+    fields: [field('App key', { name: 'clientId', required: true, autocomplete: 'off', value: knownClient('dropbox').clientId ?? '' })],
+    button: 'Continue to Dropbox',
   }),
   mega: () => ({
     intro: h('p', { className: 'hint' }, 'Your password is used once to sign in and is not stored. Files go in a VidVault folder.'),
@@ -565,8 +596,8 @@ function storagePage(holder) {
   holder.append(h('div', { className: 'stack', style: 'gap:1.75rem' },
     h('h1', {}, 'Storage'), list,
     h('section', { className: 'stack' }, h('h2', {}, 'Connect storage'), h('div', { className: 'services' },
-      service('gdrive', '15 GB free, shared with Gmail and Photos'), service('mega', '20 GB free, encrypted'), service('s3', 'R2, B2, Wasabi, AWS')),
-    h('p', { className: 'hint' }, 'You can connect several accounts of the same service. New videos go to the account with the most free space unless you choose one.')),
+      service('gdrive', '15 GB free, shared with Gmail and Photos'), service('dropbox', '2 GB free'), service('mega', '20 GB free, encrypted'), service('s3', 'R2, B2, Wasabi, AWS')),
+    h('p', { className: 'hint' }, 'You can connect several accounts of the same service. New files go to the account with the most free space unless you choose one.')),
     h('section', { className: 'stack' }, h('h2', {}, 'Other devices'),
       h('p', { className: 'soft' }, 'Your connections are kept in this browser only. Anyone who can use this browser profile can open your gallery. Move them to your phone or another computer with a transfer code.'),
       h('div', { className: 'row' }, share, h('button', { className: 'btn', onclick: openImport }, 'I have a transfer code')))));
@@ -579,21 +610,21 @@ function storagePage(holder) {
     list.replaceChildren(...library.accounts.map((a) => {
       ask(a);
       const videos = copiesIn(a.id);
-      const only = videos.filter((v) => v.copies.length === 1).length;
+      const only = videos.filter((v) => v.copies.length === 1);
       const space = room.get(a.id);
       const problem = library.problems.get(a.id);
       const rename = () => dialog(`Edit ${a.name}`, (close) => h('form', {
         onsubmit: act(async (e) => { const d = new FormData(e.target); editAccount(a.id, { name: d.get('name'), limitBytes: readLimit(d) }); close(); refresh(); }),
       }, field('Name', { name: 'name', value: a.name, required: true, maxLength: 60 }), limitField(a.limitBytes),
       h('div', { className: 'row end' }, h('button', { type: 'button', className: 'btn', onclick: close }, 'Cancel'), h('button', { className: 'btn main' }, 'Save changes'))));
-      const remove = () => confirmDialog(`Disconnect ${a.name}?`, `Its files stay in the account and come back if you connect it again.${only ? ` Until then, ${only} ${only === 1 ? 'video' : 'videos'} stored only there will not be in the gallery.` : ''}`, 'Disconnect',
+      const remove = () => confirmDialog(`Disconnect ${a.name}?`, `Its files stay in the account and come back if you connect it again.${only.length ? ` Until then, what is stored only there (${countOf(only)}) will not be in the gallery.` : ''}`, 'Disconnect',
         () => disconnect(a.id));
       return h('div', { className: 'account' },
         h('div', { className: 'row' }, h('span', { className: 'dot', color: colorOf(a.id) }), h('b', {}, a.name), h('span', { className: 'soft grow' }, a.name === TYPE_NAMES[a.type] ? '' : TYPE_NAMES[a.type]),
           h('button', { className: 'btn small', onclick: () => openConnect(a.type, a) }, 'Reconnect'),
           h('button', { className: 'btn small', onclick: rename }, 'Edit'), h('button', { className: 'btn small bad', onclick: remove }, 'Disconnect')),
         space?.total && h('progress', { max: 1, value: 1 - space.free / space.total, color: colorOf(a.id) }),
-        h('span', { className: problem ? 'err' : 'hint num' }, problem ?? [`${videos.length} ${videos.length === 1 ? 'video' : 'videos'}, ${bytes(videos.reduce((sum, v) => sum + v.size, 0))}`,
+        h('span', { className: problem ? 'err' : 'hint num' }, problem ?? [`${countOf(videos)}, ${bytes(videos.reduce((sum, v) => sum + v.size, 0))}`,
           space?.total && `${bytes(space.free)} free of ${bytes(space.total)}`, a.limitBytes && `limit ${bytes(a.limitBytes)}`].filter(Boolean).join(' · ')));
     }));
   };
@@ -610,7 +641,7 @@ function extensionPage(holder) {
       h('li', {}, 'Install “Save to VidVault” in Firefox on your computer. The project’s README has the steps.'),
       h('li', {}, 'Connect your storage here first, then come back to this page.'),
       h('li', {}, 'Press the extension’s button in the toolbar and choose ', h('b', {}, 'Connect to this gallery'), '.')),
-    h('p', { className: 'soft' }, 'After that, point at a video on any site and press Save to VidVault. Firefox downloads it and uploads it to your storage, so keep Firefox open until it finishes. Changes you make under Storage reach the extension when this site is open.')));
+    h('p', { className: 'soft' }, 'After that, point at a video on any site and press Save to VidVault. To save an image, or one frame of a video, right-click it. Firefox downloads it and uploads it to your storage, so keep Firefox open until it finishes. Changes you make under Storage reach the extension when this site is open.')));
   refresh = () => {
     status.className = extensionHere() ? '' : 'soft';
     status.textContent = extensionHere() ? 'The extension is connected to this gallery.' : 'The extension is not connected in this browser yet.';
@@ -620,7 +651,7 @@ function extensionPage(holder) {
 
 /* ---------- start ---------- */
 
-const message = await finishGoogle();
+const message = await finishSignIn();
 renderShell();
 addEventListener('hashchange', route);
 addEventListener('vidvault:library', () => refresh());

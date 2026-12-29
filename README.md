@@ -1,7 +1,7 @@
 # VidVault
 
-A private video gallery that runs on GitHub Pages, and a Firefox extension that saves videos from the sites you visit to it.
-There is no server. Videos are kept in your own Google Drive, MEGA or S3-compatible storage (Cloudflare R2, Backblaze B2, Wasabi, AWS), and your browser talks to them directly.
+A private gallery for videos and images that runs on GitHub Pages, and a Firefox extension that saves them to it from the sites you visit.
+There is no server. Everything is kept in your own Google Drive, Dropbox, MEGA or S3-compatible storage (Cloudflare R2, Backblaze B2, Wasabi, AWS), and your browser talks to them directly.
 
 ## Set up
 
@@ -19,7 +19,15 @@ Open **Storage** on the site.
 | --- | --- |
 | MEGA | Email and password, plus a two-factor code if you use one. The password is not stored, only the session. The quickest to start with. |
 | Google Drive | A free Google registration for your site. The dialog lists the steps. VidVault only sees files it created. |
+| Dropbox | A free Dropbox app for your site. The steps are below and in the dialog. VidVault only sees a folder of its own, under `Apps`. |
 | S3-compatible | A private bucket, a key limited to it, and a CORS rule that the dialog gives you to paste. |
+
+To connect Dropbox:
+
+1. Open https://www.dropbox.com/developers/apps/create and choose **Scoped access**, then **App folder**. Give the app any name that is still free.
+2. On the **Permissions** tab, tick `account_info.read`, `files.metadata.read`, `files.content.read` and `files.content.write`, and press **Submit**. Do this before connecting: a sign-in only gets the permissions that were ticked at the time.
+3. On the **Settings** tab, add the address of your site under **Redirect URIs**. The dialog shows it.
+4. Copy the **App key** into the dialog. The secret is not needed.
 
 ### 3. Install the extension
 
@@ -42,9 +50,23 @@ Open your VidVault site, press the extension's toolbar button and choose **Conne
 - Point at a player and press **Save to VidVault**.
 - Or press the toolbar button. It lists the players and the video files the page loaded, and lets you choose the storage.
 - Or right-click a video, a link or the page.
-- Or press **Add video** on the site to upload files, or to paste a link when the extension is connected.
+- Or press **Add** on the site to upload files, or to paste a link when the extension is connected.
 
 Firefox downloads the video with your own connection and login, then uploads it. Keep Firefox open while it works.
+
+### Save images
+
+- Right-click an image and choose **Save this image to VidVault**. This also works on a link to an image.
+- Right-click a video or live stream and choose **Save this frame as an image to VidVault**. It saves the picture that was showing when you right-clicked, in the video's full size. Copy-protected videos do not allow it.
+- Or press **Add** on the site to upload image files.
+
+The extension takes the largest version that the page mentions, which can be larger than what you see. JPEG, PNG, GIF, WebP, AVIF, HEIC, BMP and SVG are kept as they are. Firefox cannot show HEIC, so those have no thumbnail there, but they can be downloaded.
+
+Some sites show a menu of their own on a right-click. Hold **Shift** while you right-click to get Firefox's menu. When several entries apply, Firefox puts them together under **Save to VidVault**.
+
+A small window then asks for a name, with a suggestion filled in. Press **Enter** to save, or **Esc** to cancel.
+
+On the site, click an image for full screen, and use the arrow keys to go to the next one.
 
 ### Save only a section
 
@@ -81,21 +103,21 @@ On the site, open **Storage** and choose **Use on another device**. It makes a c
 ## Good to know
 
 - **Your keys** are kept in the browser's storage for the site, and in the extension. Anyone who can use your browser profile can open the gallery. All GitHub Pages sites under one account share that storage, so do not publish untrusted code in your other repositories.
-- **To cut off a lost device**, change your MEGA password, remove the app at https://myaccount.google.com/connections, or delete the bucket's key. Then reconnect.
-- **In your cloud drive** there is a `VidVault` folder with the videos under readable names, thumbnails, and `vidvault-index.json`, which holds titles, tags and favourites. If the index is lost, the videos still appear, named after their files. Keep the code in square brackets if you rename a file.
+- **To cut off a lost device**, change your MEGA password, remove the app at https://myaccount.google.com/connections or https://www.dropbox.com/account/connected_apps, or delete the bucket's key. Then reconnect.
+- **In your cloud drive** there is a `VidVault` folder with the videos and images under readable names, thumbnails, and `vidvault-index.json`, which holds titles, tags and favourites. If the index is lost, the videos still appear, named after their files. Keep the code in square brackets if you rename a file.
 - **Editing on two devices in the same few seconds** can lose one of the edits. Videos are never lost this way.
 - **MEGA limits** how much free accounts may download per day, and that includes watching.
 
 ## How it works
 
 ```
-Firefox extension: download, join streams into one file ──► Drive, MEGA, S3
-Site: list, details, thumbnails ◄──► Drive, MEGA, S3
-Player ◄── service worker ◄── page: fetches and decrypts the part being watched ◄── Drive, MEGA
+Firefox extension: download, join streams into one file ──► Drive, Dropbox, MEGA, S3
+Site: list, details, thumbnails, images ◄──► Drive, Dropbox, MEGA, S3
+Player ◄── service worker ◄── page: fetches and decrypts the part being watched ◄── Drive, Dropbox, MEGA
 ```
 
 - `docs/` is the site. `docs/lib/storage/` has one file per service, and `index.js` there describes how to add one.
-- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes. `docs/cutter.js` is the cutting editor and `docs/lib/cut.js` writes the shorter file, also when the extension saves only a section.
+- `docs/lib/library.js` reads and writes the gallery. `docs/sw.js` and `docs/lib/player.js` make remote files playable. `docs/controls.js` is the player's controls and `docs/frames.js` finds the pictures for its progress bar, which `docs/lib/frames.js` makes. `docs/cutter.js` is the cutting editor and `docs/lib/cut.js` writes the shorter file, also when the extension saves only a section. `docs/viewer.js` shows images and `docs/lib/image.js` recognises them.
 - `extension/detect.js` decides what counts as a video, `download.js` fetches it, `dash.js` handles DASH streams.
 - `extension/shared/` is a copy of `docs/lib` and `docs/vendor`. Run `npm run sync` after changing those.
 - `docs/vendor/` holds [megajs](https://github.com/qgustavor/mega) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0) and [aws4fetch](https://github.com/mhart/aws4fetch) (MIT), unmodified. `npm run vendor` refreshes them from `node_modules`.

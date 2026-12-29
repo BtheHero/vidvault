@@ -3,6 +3,7 @@ import { classify, cleanTitle, findInPage, planCandidates, readManifest, visible
 import { cutFile, downloadFile, downloadStream, finished } from './download.js';
 import { openStore, removeStore, stableUrl, sweepStores } from './keep.js';
 import { stamp } from './shared/lib/cut.js';
+import { IMAGE_FILE, imageType } from './shared/lib/image.js';
 import { addVideo } from './shared/lib/library.js';
 import { prepare } from './shared/lib/media.js';
 import { createQueue } from './shared/lib/queue.js';
@@ -111,7 +112,7 @@ browser.webRequest.onBeforeSendHeaders.addListener((d) => {
 const notify = (title, message) => browser.notifications.create({ type: 'basic', iconUrl: 'icons/icon.svg', title, message });
 const queue = createQueue({
   onFinish(job) {
-    if (job.status === 'error') { notify('Could not save the video', `${job.title}: ${job.error}`); return; }
+    if (job.status === 'error') { notify('Could not save it', `${job.title}: ${job.error}`); return; }
     notify('Saved to VidVault', job.title);
     tellGallery();
   },
@@ -156,7 +157,7 @@ const restored = (async () => {
   }
   await sweepStores([...records.keys()]);
   if (unfinished.length !== records.size) await writeRecords();
-  if (records.size) notify(records.size === 1 ? 'One video is unfinished' : `${records.size} videos are unfinished`, 'Press the extension’s button to resume.');
+  if (records.size) notify(records.size === 1 ? 'One save is unfinished' : `${records.size} saves are unfinished`, 'Press the extension’s button to resume.');
 })().catch((err) => console.error(err));
 
 /** Downloads and uploads. Whatever stops it, the store keeps what was downloaded for the next try. */
@@ -191,10 +192,13 @@ function findStopped({ pageUrl, source, section }) {
     : source.candidates?.some((a) => r.source.candidates?.some((b) => alike(a, b, samePage(r.pageUrl, pageUrl))))));
 }
 
+async function requireAccount() {
+  if (!(await settings()).accounts.length) throw new Error('Connect the extension to your gallery first. Open your VidVault site and press this extension’s button.');
+}
 async function start({ title, pageUrl, choice, source, section = null, blob, secret = false }) {
   if (section) title = `${title} (${label(section.start)} to ${section.end === null ? 'the end' : label(section.end)})`;
   await restored;
-  if (!(await settings()).accounts.length) throw new Error('Connect the extension to your gallery first. Open your VidVault site and press this extension’s button.');
+  await requireAccount();
   const old = blob ? null : findStopped({ pageUrl, source, section });
   if (old) {
     Object.assign(old, { source, at: Date.now(), secret: old.secret || secret }, choice && { choice });
@@ -224,7 +228,11 @@ function sectionOf(value) {
 
 async function fetchCandidate(item, tools, store) {
   const { get, done } = asPage(item);
-  try { return await (item.kind === 'stream' ? downloadStream : downloadFile)(get, item.url, { ...tools, length: item.length, store }); } finally { done(); }
+  try {
+    const file = await (item.kind === 'stream' ? downloadStream : downloadFile)(get, item.url, { ...tools, length: item.length, store });
+    if (item.kind === 'image' && !(await imageType(file.blob))) { await store.clear(); throw new Error('The site did not send an image.'); }
+    return file;
+  } finally { done(); }
 }
 
 /** Tries each candidate in turn. The first one's problem is the one worth reporting. */
@@ -252,11 +260,11 @@ async function fetchLink(link, referer, tools, store) {
       const res = await get(link, { signal: stop.signal });
       if (!res.ok) throw new Error(`The site answered with an error (HTTP ${res.status}).`);
       const type = res.headers.get('content-type') ?? '';
-      const kind = classify({ url: res.url || link, type: 'media', contentType: type })?.kind;
+      const kind = classify({ url: res.url || link, type: 'media', contentType: type })?.kind ?? (/^image\//i.test(type) ? 'image' : null);
       if (kind) { stop.abort(); candidates = [{ kind, url: link, referer }]; } else candidates = /html/i.test(type) ? findInPage(await res.text(), res.url || link) : [];
     }
   } finally { done(); }
-  if (!candidates.length) throw new Error('No video was found at that link. Open the page, press play, and save it from there.');
+  if (!candidates.length) throw new Error('No video or image was found at that link. Open the page, press play, and save it from there.');
   return fetchFirst(candidates, tools, store);
 }
 
@@ -273,11 +281,45 @@ async function save(tab, target, section = null) {
 }
 
 const saveBlob = (tab, blob, section) => start({ title: cleanTitle(tab.title) || 'Untitled video', pageUrl: tab.url, source: { held: true }, section, blob, secret: tab.incognito });
+/** Images waiting for a name: id -> { title, blob or src for the preview, save, windowId } */
+const unnamed = new Map();
+/** Opens a small window with a suggested name. Nothing is saved until the person presses Save there. */
+async function askName(tab, title, source, about = {}) {
+  await requireAccount();
+  const id = randomId();
+  const waiting = { title, blob: source.blob, src: source.src, save: (name) => start({ pageUrl: tab.url, secret: tab.incognito, ...about, title: name, source: source.blob ? { held: true } : { candidates: source.candidates }, blob: source.blob }) };
+  unnamed.set(id, waiting);
+  try {
+    const [width, height] = [440, 400];
+    const around = await browser.windows.get(tab.windowId);
+    waiting.windowId = (await browser.windows.create({
+      type: 'popup', url: browser.runtime.getURL(`name.html#${id}`), width, height, incognito: tab.incognito,
+      left: Math.round(around.left + (around.width - width) / 2), top: Math.round(around.top + (around.height - height) / 3),
+    })).id;
+  } catch (err) { unnamed.delete(id); throw err; }
+}
+browser.windows.onRemoved.addListener((windowId) => { for (const [id, w] of unnamed) if (w.windowId === windowId) unnamed.delete(id); });
+
+/** image: { src, best, linked, alt, frameUrl } as the page shows it. The largest version is tried first. */
+function saveImage(tab, image, blob = null) {
+  const title = [image.alt, tab.title].map((t) => cleanTitle(t)).find((t) => t.length > 2) ?? 'Untitled image';
+  if (blob) return askName(tab, title, { blob });
+  const addresses = [...new Set([image.linked, image.best, image.src])].filter((url) => /^https?:/.test(url ?? ''));
+  if (!addresses.length) throw new Error('This image cannot be saved.');
+  return askName(tab, title, { src: image.src, candidates: addresses.map((url) => ({ kind: 'image', url, referer: image.frameUrl ?? tab.url })) });
+}
+/** The frame a video showed. time: where in the video, or null for a live one. */
+async function saveFrame(tab, blob, time) {
+  const { site } = await settings();
+  const own = Boolean(site && tab.url.startsWith(site)); // a video in the gallery itself
+  const title = cleanTitle(own ? tab.title.replace(/ · VidVault$/, '') : tab.title) || 'Untitled video';
+  return askName(tab, time === null ? `${title} (frame)` : `${title} (frame at ${label(Math.floor(time))})`, { blob }, own ? { pageUrl: null } : {});
+}
+const nameInLink = (url) => { const last = url.pathname.split('/').filter(Boolean).at(-1) ?? ''; try { return decodeURIComponent(last).replace(/\.\w{2,5}$/, ''); } catch { return last; } };
 const saveLink = (link, { referer, choice, secret } = {}) => {
   const url = new URL(link);
   if (!/^https?:$/.test(url.protocol)) throw new Error('Only web links can be saved.');
-  const name = decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) ?? '').replace(/\.\w{2,5}$/, '');
-  return start({ title: name || url.hostname, pageUrl: url.href, choice, source: { link: url.href, referer }, secret });
+  return start({ title: nameInLink(url) || url.hostname, pageUrl: url.href, choice, source: { link: url.href, referer }, secret });
 };
 
 /* ---------- messages from the popup, pages and the gallery ---------- */
@@ -297,6 +339,19 @@ const handlers = {
   clear: () => queue.clear(['done']),
   // From the button on a player. A blob is sent along when the page holds the whole file in memory.
   savePlayer: ({ video, blob }, sender) => (blob ? saveBlob(sender.tab, blob, sectionOf(video.section)) : save(sender.tab, { video }, sectionOf(video.section))),
+  saveImage: ({ image, blob }, sender) => saveImage(sender.tab, image, blob),
+  saveFrame: ({ blob, time }, sender) => saveFrame(sender.tab, blob, time),
+  naming({ id }, sender) {
+    const { title, blob, src } = (sender.url?.startsWith(SELF) && unnamed.get(id)) || {};
+    if (!title) throw new Error('This image is no longer waiting. Right-click it again.');
+    return { title, blob, src };
+  },
+  async named({ id, title }, sender) {
+    const waiting = sender.url?.startsWith(SELF) && unnamed.get(id);
+    if (!waiting) throw new Error('This image is no longer waiting. Right-click it again.');
+    await waiting.save(cleanTitle(title) || waiting.title);
+    unnamed.delete(id);
+  },
   async connect({ site, accounts }, sender) {
     if (!sender.url?.startsWith(SELF)) throw new Error('Connect from the extension’s own window.');
     await browser.storage.local.set({ site, accounts });
@@ -309,14 +364,47 @@ browser.runtime.onMessage.addListener((message, sender) => {
   return Promise.resolve().then(() => handlers[message.type](message, sender)).then((value) => ({ value }), (err) => ({ error: err.message }));
 });
 
-browser.menus.create({ id: 'video', title: 'Save this video to VidVault', contexts: ['video'] });
-browser.menus.create({ id: 'link', title: 'Save video from this link to VidVault', contexts: ['link'] });
-browser.menus.create({ id: 'page', title: 'Save video on this page to VidVault', contexts: ['page', 'frame'] });
+const MENU = { video: ['video'], frame: ['video'], image: ['image'], link: ['link'], page: ['page', 'frame'] };
+const TITLES = {
+  video: 'Save this video to VidVault', frame: 'Save this frame as an image to VidVault', image: 'Save this image to VidVault',
+  link: 'Save video or image from this link to VidVault', page: 'Save video on this page to VidVault',
+};
+for (const [id, contexts] of Object.entries(MENU)) browser.menus.create({ id, title: TITLES[id], contexts });
+/** Runs one of the page script's functions. Nothing comes back from pages that Firefox closes to extensions. */
+async function inPage(tab, info, name, ...args) {
+  const [answer] = await browser.tabs.executeScript(tab.id, { frameId: info.frameId ?? 0, matchAboutBlank: true, code: `window.${name}?.(${args.map((a) => JSON.stringify(a ?? null)).join()})` }).catch(() => []);
+  if (answer?.error) throw new Error(answer.error);
+  return answer;
+}
+
+// Firefox only names what is on top. The page script also knows what lies under a see-through layer.
+const ANYWHERE = ['page', 'frame', 'link', 'image', 'video', 'selection'];
+let widened = false;
+browser.menus.onShown.addListener(async (info, tab) => {
+  if (!tab || !info.contexts.some((c) => ANYWHERE.includes(c))) return;
+  const under = await inPage(tab, info, 'vidvaultUnder');
+  const more = [under?.video && !info.contexts.includes('video') && 'frame', under?.image && !info.contexts.includes('image') && 'image'].filter(Boolean);
+  if (!more.length) return;
+  widened = true;
+  await Promise.all(more.map((id) => browser.menus.update(id, { contexts: ANYWHERE })));
+  await browser.menus.refresh();
+});
+browser.menus.onHidden.addListener(() => {
+  if (!widened) return;
+  widened = false;
+  for (const id of ['frame', 'image']) browser.menus.update(id, { contexts: MENU[id] });
+});
 browser.menus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'link') await saveLink(info.linkUrl, { referer: tab.url, secret: tab.incognito });
+    if (info.menuItemId === 'image') {
+      const src = info.mediaType === 'image' ? info.srcUrl : null;
+      if (!(await inPage(tab, info, 'vidvaultSaveImage', src))) await saveImage(tab, { src, frameUrl: info.frameUrl });
+    } else if (info.menuItemId === 'frame') {
+      if (!(await inPage(tab, info, 'vidvaultSaveFrame', info.srcUrl))) throw new Error('Firefox does not let extensions look at this page.');
+    } else if (info.menuItemId === 'link' && IMAGE_FILE.test(new URL(info.linkUrl).pathname)) await saveImage(tab, { src: info.linkUrl, alt: nameInLink(new URL(info.linkUrl)) });
+    else if (info.menuItemId === 'link') await saveLink(info.linkUrl, { referer: tab.url, secret: tab.incognito });
     else await save(tab, info.menuItemId === 'video' ? { video: { src: info.srcUrl, frameUrl: info.frameUrl ?? tab.url } } : {});
-  } catch (err) { notify('Could not save the video', err.message); }
+  } catch (err) { notify('Could not save it', err.message); }
 });
 
 browser.runtime.onInstalled.addListener(async ({ reason }) => { if (reason === 'install' && !(await settings()).site) browser.runtime.openOptionsPage(); });

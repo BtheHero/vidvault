@@ -1,6 +1,7 @@
 import { mergeAccounts, readAccount } from './lib/library.js';
 import { TYPE_NAMES, driverFor, testAccount } from './lib/storage/index.js';
-import { authUrl, exchangeCode } from './lib/storage/gdrive.js';
+import * as dropbox from './lib/storage/dropbox.js';
+import * as google from './lib/storage/gdrive.js';
 import { megaLogin } from './lib/storage/mega.js';
 import { base64url, fromBase64url, randomId } from './lib/util.js';
 
@@ -52,14 +53,15 @@ async function keep({ type, name, limitBytes, config, reconnect }) {
   const old = library.accounts.find((a) => a.id === reconnect);
   saveAccounts(old ? library.accounts.map((a) => (a === old ? { ...a, config } : a)) : [...library.accounts, account]);
 }
-const PENDING = 'vidvault.google';
+const PENDING = 'vidvault.signin';
+const SIGN_IN = { gdrive: google, dropbox }; // services that ask on a page of their own
 
-/** Returns an address to visit for Google, and nothing for the others, which are connected at once. */
+/** Returns an address to visit for Google and Dropbox, and nothing for the others, which are connected at once. */
 export async function connect(type, { name, limitBytes, reconnect, ...values }) {
-  if (type === 'gdrive') {
+  if (SIGN_IN[type]) {
     const state = randomId(24);
-    const { url, verifier } = await authUrl({ clientId: values.clientId.trim(), redirectUri: redirectUri(), state });
-    sessionStorage.setItem(PENDING, JSON.stringify({ state, verifier, name, limitBytes, reconnect, clientId: values.clientId.trim(), clientSecret: values.clientSecret.trim() }));
+    const { url, verifier } = await SIGN_IN[type].authUrl({ clientId: values.clientId.trim(), redirectUri: redirectUri(), state });
+    sessionStorage.setItem(PENDING, JSON.stringify({ type, state, verifier, name, limitBytes, reconnect, clientId: values.clientId.trim(), clientSecret: values.clientSecret?.trim() }));
     return url;
   }
   if (type === 's3' && values.endpoint && !/^(https:|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(`${values.endpoint}/`)) throw new Error('The endpoint must start with https://');
@@ -68,19 +70,19 @@ export async function connect(type, { name, limitBytes, reconnect, ...values }) 
   return null;
 }
 
-/** Finishes signing in when Google sends the person back. Returns a message, or null if this is an ordinary visit. */
-export async function finishGoogle() {
+/** Finishes signing in when Google or Dropbox sends the person back. Returns a message, or null if this is an ordinary visit. */
+export async function finishSignIn() {
   const params = new URLSearchParams(location.search);
   if (!params.has('state')) return null;
   history.replaceState(null, '', `${location.pathname}#/storage`);
   const pending = JSON.parse(sessionStorage.getItem(PENDING));
   sessionStorage.removeItem(PENDING);
-  if (params.get('error')) return 'Google sign-in was cancelled.';
+  if (params.get('error')) return 'Sign-in was cancelled.';
   if (!pending || pending.state !== params.get('state')) return 'That sign-in was started somewhere else. Try connecting again.';
   try {
-    const config = await exchangeCode({ ...pending, redirectUri: redirectUri(), code: params.get('code') });
-    await keep({ type: 'gdrive', name: pending.name, limitBytes: pending.limitBytes, reconnect: pending.reconnect, config });
-    return 'Google Drive connected.';
+    const config = await SIGN_IN[pending.type].exchangeCode({ ...pending, redirectUri: redirectUri(), code: params.get('code') });
+    await keep({ type: pending.type, name: pending.name, limitBytes: pending.limitBytes, reconnect: pending.reconnect, config });
+    return `${TYPE_NAMES[pending.type]} connected.`;
   } catch (err) { return err.message; }
 }
 

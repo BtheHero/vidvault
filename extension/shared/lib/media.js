@@ -1,4 +1,5 @@
 import { frameReader, makeBoard } from './frames.js';
+import { imageType, readImage } from './image.js';
 import { createTemp } from './temp.js';
 
 // Large, and only needed when something is being added.
@@ -68,12 +69,17 @@ export async function inspect(blob) {
 
 /**
  * Gets a downloaded or chosen file ready for storing: { blob, ext, details, thumbnail, board, cleanup }.
- * MP4 and WebM stay untouched; other containers are repackaged so browsers can play them.
+ * Pictures, MP4 and WebM stay untouched; other containers are repackaged so browsers can play them.
  */
 export async function prepare(blob, { name = '', type = blob.type, signal, onStage = () => {} } = {}) {
+  const picture = await imageType(blob);
+  if (picture) {
+    const { thumbnail, ...details } = await readImage(blob, picture);
+    return { blob, ext: picture, details: { duration: null, ...details }, thumbnail, board: null, cleanup: async () => {} };
+  }
   const known = await inspect(blob);
   const guess = /\.(avi|flv|wmv|ogv|3gp|mpe?g|mkv|mov|mp4|webm)$/i.exec(name)?.[1].toLowerCase() ?? OTHER[type.split(';')[0]];
-  if (!known && !guess) throw new Error('That is not a video file.');
+  if (!known && !guess) throw new Error('That is not a video or image.');
   if (!known && /^\s*(<|\{)/.test(await blob.slice(0, 64).text())) throw new Error('The site sent a web page instead of the video.');
   const native = { MP4: 'mp4', WebM: 'webm' }[known?.format];
   let result = { blob, ext: native ?? guess ?? 'mkv', cleanup: async () => {} };
@@ -92,6 +98,8 @@ export async function prepare(blob, { name = '', type = blob.type, signal, onSta
 
 /** The thumbnail, and the sheet of pictures for the player's progress bar. Either can be null; a video is saved without. */
 export async function makePictures(blob, duration, { signal, onStage = () => {} } = {}) {
+  const picture = await imageType(blob);
+  if (picture) return { thumbnail: (await readImage(blob, picture)).thumbnail, board: null };
   const thumbnail = await makeThumbnail(blob).catch(() => null);
   let board = null;
   if (duration) {

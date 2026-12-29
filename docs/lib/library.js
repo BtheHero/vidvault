@@ -1,24 +1,27 @@
+import { IMAGE_MIME } from './image.js';
 import { driverFor, rankAccounts } from './storage/index.js';
 import { exclusive, randomId } from './util.js';
 
 /*
  * There is no central database. Each storage account describes itself:
- *   Some title [Ab3dE6gH9k].mp4     a video; the code in brackets is its id
+ *   Some title [Ab3dE6gH9k].mp4     a video or image; the code in brackets is its id
  *   [Ab3dE6gH9k].jpg                its thumbnail
  *   [Ab3dE6gH9k].frames.jpg         a sheet of small pictures for the player's progress bar
  *   vidvault-index.json             titles, tags and so on, by id
  * The file list is the truth about what exists. If the index is lost or two devices overwrite each
  * other's changes, videos still show up, with the title taken from the file name.
+ * Images are kept and treated the same way, with kind 'image'. What this code calls a video can be either.
  */
 const INDEX = 'vidvault-index.json';
 const NAME = /^(.*?) ?\[([A-Za-z0-9]{10})\]\.([a-z0-9]{2,4})$/;
 const BOARD = /^\[([A-Za-z0-9]{10})\]\.frames\.jpg$/;
-const MIME = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska' };
+const MIME = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', ...IMAGE_MIME };
+const kindOf = (ext) => (Object.hasOwn(IMAGE_MIME, ext) ? 'image' : 'video');
 
 /** A name that is safe on every service and still recognisable when browsing the cloud drive. */
 export function fileName(title, id, ext) {
   const base = title.normalize('NFC').replace(/[\\/:*?"<>|\u0000-\u001f\u007f[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return `${Array.from(base || 'Video').slice(0, 80).join('').trim()} [${id}].${ext}`;
+  return `${Array.from(base || (kindOf(ext) === 'image' ? 'Image' : 'Video')).slice(0, 80).join('').trim()} [${id}].${ext}`;
 }
 
 async function readIndex(driver, files) {
@@ -42,16 +45,16 @@ export async function readAccount(account) {
   const videos = [];
   for (const file of files) {
     const match = NAME.exec(file.name);
-    if (match?.[3] === 'jpg') thumbs.set(match[2], file.id);
+    if (match?.[3] === 'jpg' && !match[1]) thumbs.set(match[2], file.id);
     const sheet = BOARD.exec(file.name);
     if (sheet) boards.set(sheet[1], file.id);
   }
   for (const file of files) {
     const [, title, id, ext] = NAME.exec(file.name) ?? [];
-    if (!id || ext === 'jpg') continue;
+    if (!id || (ext === 'jpg' && !title)) continue; // a thumbnail has no title
     videos.push({
-      title: title || 'Untitled video', description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, createdAt: 0, updatedAt: 0,
-      ...entries[id], id, size: file.size, ext, mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null, board: boards.get(id) ?? null,
+      title: title || 'Untitled', description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, createdAt: 0, updatedAt: 0,
+      ...entries[id], id, size: file.size, ext, kind: kindOf(ext), mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null, board: boards.get(id) ?? null,
     });
   }
   return videos;
@@ -120,7 +123,7 @@ export function addBoard(account, video, sheet) {
 /** Uploads a new video to the chosen account, or to the one with most room, moving on if an upload fails. */
 export async function addVideo({ accounts, choice, blob, thumbnail, board, details, signal, onStage = () => {} }) {
   const now = Date.now();
-  const video = { description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, ...details, id: randomId(), size: blob.size, createdAt: now, updatedAt: now };
+  const video = { description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, ...details, kind: kindOf(details.ext), id: randomId(), size: blob.size, createdAt: now, updatedAt: now };
   const usage = async (account) => (await driverFor(account).list()).reduce((sum, f) => sum + f.size, 0);
   let failure;
   for (const account of await rankAccounts(accounts, choice, blob.size, usage)) {

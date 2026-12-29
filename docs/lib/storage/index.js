@@ -1,3 +1,4 @@
+import { createDropbox } from './dropbox.js';
 import { createGdrive } from './gdrive.js';
 import { createMega } from './mega.js';
 import { createS3 } from './s3.js';
@@ -13,8 +14,8 @@ import { createS3 } from './s3.js';
  *   check()                                         optional, extra test while connecting
  * To add a service, write one of these and register it here.
  */
-const DRIVERS = { gdrive: createGdrive, mega: createMega, s3: createS3 };
-export const TYPE_NAMES = { gdrive: 'Google Drive', mega: 'MEGA', s3: 'S3-compatible' };
+const DRIVERS = { gdrive: createGdrive, dropbox: createDropbox, mega: createMega, s3: createS3 };
+export const TYPE_NAMES = { gdrive: 'Google Drive', dropbox: 'Dropbox', mega: 'MEGA', s3: 'S3-compatible' };
 
 const live = new Map();
 export function driverFor(account) {
@@ -48,6 +49,6 @@ export async function rankAccounts(accounts, choice, size, usage = () => 0) {
     } catch { return null; }
   }));
   const fits = rated.filter((r) => r && (r.free === null || r.free > size)).sort((a, b) => (b.free ?? 0) - (a.free ?? 0));
-  if (!fits.length) throw new Error(accounts.length ? 'No connected storage has room for this video, or none could be reached.' : 'Connect storage on your VidVault site first.');
+  if (!fits.length) throw new Error(accounts.length ? 'No connected storage has room for this file, or none could be reached.' : 'Connect storage on your VidVault site first.');
   return fits.map((r) => r.account);
 }

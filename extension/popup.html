@@ -5,7 +5,7 @@
   <div class="row"><h1 class="grow">Save to VidVault</h1><button id="gallery">Gallery</button><button id="settings">Settings</button></div>
   <p id="problem" class="err" role="alert" hidden></p>
   <section id="offer" class="stack" hidden>
-    <p>This looks like a VidVault gallery. Connecting lets the extension save videos to the storage you connected there. Only do this on your own site.</p>
+    <p>This looks like a VidVault gallery. Connecting lets the extension save videos and images to the storage you connected there. Only do this on your own site.</p>
     <p class="clip soft" id="offer-site"></p>
     <button id="connect" class="main">Connect to this gallery</button>
   </section>
@@ -14,7 +14,7 @@
     <section><h2>Videos on this page</h2><div id="videos"></div></section>
     <section id="files-section" hidden><h2>Files the page loaded</h2><div id="files"></div></section>
     <section id="part">
-      <label class="check"><input type="checkbox" id="part-on"> Save only a section</label>
+      <label class="check"><input type="checkbox" id="part-on"> Save only a section of the video</label>
       <div id="part-times" class="row times" hidden>
         <label>From <input id="part-from" value="0:00" inputmode="numeric" autocomplete="off"></label><button id="from-now" title="Use the moment the player is at">Now</button>
         <label>to <input id="part-to" placeholder="the end" inputmode="numeric" autocomplete="off"></label><button id="to-now" title="Use the moment the player is at">Now</button>

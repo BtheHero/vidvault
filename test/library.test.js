@@ -6,6 +6,7 @@ import { after, before, test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { keptParts, openForCutting, parseStamp, readAhead, stamp, tidy, writeParts } from '../docs/lib/cut.js';
 import endpoints from '../docs/lib/endpoints.js';
+import { imageType } from '../docs/lib/image.js';
 import { addBoard, addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
 import { pieceReader } from '../docs/lib/player.js';
@@ -15,7 +16,7 @@ import { driverFor, testAccount } from '../docs/lib/storage/index.js';
 import { megaLogin } from '../docs/lib/storage/mega.js';
 import { cutFile, downloadFile, downloadStream, finished } from '../extension/download.js';
 import { keepPieces, memoryStore, stableUrl } from '../extension/keep.js';
-import { fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
+import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
 
 let clouds, accounts, samples, site;
 const blob = new Blob([crypto.randomBytes(20 * 1024 * 1024)], { type: 'video/mp4' }); // more than one part everywhere
@@ -24,11 +25,12 @@ const details = { title: 'Ünïcode & (odd) "name" \'x\' [1]/2*!', ext: 'mp4', d
 const thumbnail = new Blob(['jpeg'], { type: 'image/jpeg' });
 
 before(async () => {
-  clouds = { mega: await fakeMega(), google: await fakeGoogle(), s3: await fakeS3() };
-  Object.assign(endpoints, clouds.google.endpoints, { mega: `${clouds.mega.url}/` });
+  clouds = { mega: await fakeMega(), google: await fakeGoogle(), s3: await fakeS3(), dropbox: await fakeDropbox() };
+  Object.assign(endpoints, clouds.google.endpoints, clouds.dropbox.endpoints, { mega: `${clouds.mega.url}/` });
   accounts = [
     { id: 'g', name: 'Drive', ...clouds.google.account }, { id: 's', name: 'Bucket', ...clouds.s3.account },
     { id: 'm', name: 'MEGA', type: 'mega', config: await megaLogin({ email: 'mock@test', password: 'mock' }) },
+    { id: 'd', name: 'Dropbox', ...clouds.dropbox.account },
   ];
   samples = tmp('samples');
   makeSamples(samples);
@@ -45,12 +47,13 @@ before(async () => {
 });
 after(() => { for (const c of [...Object.values(clouds), site]) c.close(); });
 
-for (const index of [0, 1, 2]) {
-  test(`stores, lists, reads and deletes in ${['Google Drive', 'a bucket', 'MEGA'][index]}`, async () => {
+for (const index of [0, 1, 2, 3]) {
+  test(`stores, lists, reads and deletes in ${['Google Drive', 'a bucket', 'MEGA', 'Dropbox'][index]}`, async () => {
     const account = accounts[index];
     await testAccount(account);
     const stages = [];
     if (index === 0) clouds.google.expire();
+    if (index === 3) Object.assign(clouds.dropbox.state, { expire: true, loseAnswer: true });
     const video = await addVideo({ accounts, choice: account.id, blob, thumbnail, details, onStage: (s, p) => stages.push(p) });
     assert.equal(stages.at(-1), 1);
     const [read] = await readAccount(account);
@@ -90,6 +93,49 @@ test('the sheet of small pictures goes wherever the video goes', async () => {
     await removeCopy(accounts, video, { ...video.copies[0], board: read.board });
     assert.deepEqual((await driver.list()).filter((f) => f.name.includes(video.id)), []);
     assert.equal(await addBoard(account, video, board), null, 'stored for a deleted video');
+  }
+});
+
+test('Dropbox: parts are read through links when the browser may not ask for them', async () => {
+  const { state } = clouds.dropbox;
+  const account = { id: 'fresh', ...clouds.dropbox.account }; // a new driver, which does not know yet what works
+  const driver = driverFor(account);
+  const id = await driver.put('reads \u{1F600} é.bin', blob);
+  const real = globalThis.fetch;
+  // Browsers fail the request when Dropbox turns down the question before it.
+  globalThis.fetch = async (url, options) => { if (String(url).endsWith('/files/download') && new Headers(options?.headers).has('range')) throw new TypeError('CORS'); return real(url, options); };
+  try {
+    for (const start of [0, 5000, 900_000]) assert.ok(Buffer.from(await driver.read(id, { start, end: start + 999 })).equals(whole.subarray(start, start + 1000)));
+    assert.equal(state.links, 1);
+  } finally { globalThis.fetch = real; }
+  assert.ok((await driver.list()).some((f) => f.name === 'reads  é.bin'));
+  await assert.rejects(driver.read('id:gone', { start: 0, end: 9 }), /no longer in Dropbox/);
+  await driver.remove(id);
+  await assert.rejects(testAccount({ ...account, config: { ...account.config, refreshToken: 'x' } }), /Reconnect/);
+});
+
+test('images are recognised by their contents, and kept next to their thumbnails', async () => {
+  const kinds = { 'photo.jpg': 'jpg', 'graphic.png': 'png', 'moving.gif': 'gif', 'modern.webp': 'webp', 'drawing.svg': 'svg', 'clip.mp4': null, 'clip.webm': null, 'clip.mkv': null, 'master.m3u8': null };
+  for (const [name, kind] of Object.entries(kinds)) assert.equal(await imageType(new Blob([fs.readFileSync(path.join(samples, name))])), kind, name);
+  const box = (brands) => new Blob([Buffer.concat([Buffer.from([0, 0, 0, 8 + brands.length]), Buffer.from(`ftyp${brands}`), Buffer.alloc(50)])]);
+  assert.equal(await imageType(box('avif\0\0\0\0avifmif1')), 'avif');
+  assert.equal(await imageType(box('mif1\0\0\0\0mif1avif')), 'avif');
+  assert.equal(await imageType(box('heic\0\0\0\0mif1heic')), 'heic');
+  assert.equal(await imageType(box('isom\0\0\0\0isommp41')), null);
+  assert.equal(await imageType(new Blob(['<!doctype html><svg></svg>'])), null);
+  await assert.rejects(prepare(new Blob(['nothing'])), /not a video or image/);
+
+  const photo = new Blob([fs.readFileSync(path.join(samples, 'photo.jpg'))]);
+  for (const account of accounts) {
+    const image = await addVideo({ accounts, choice: account.id, blob: photo, thumbnail, details: { title: 'Hill', ext: 'jpg', width: 1600, height: 1066 } });
+    const [read, ...rest] = await readAccount(account);
+    assert.equal(rest.length, 0);
+    assert.deepEqual([read.kind, read.title, read.ext, read.mime, read.size], ['image', 'Hill', 'jpg', 'image/jpeg', photo.size]);
+    const driver = driverFor(account);
+    assert.ok(Buffer.from(await driver.read(read.file)).equals(Buffer.from(await photo.arrayBuffer())));
+    assert.equal(Buffer.from(await driver.read(read.thumb)).toString(), 'jpeg');
+    await removeCopy(accounts, image, { accountId: account.id, file: read.file, thumb: read.thumb });
+    assert.deepEqual(await readAccount(account), []);
   }
 });
 

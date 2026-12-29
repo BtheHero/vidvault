@@ -39,6 +39,79 @@
   // Called by the popup in every frame.
   window.vidvaultScan = () => { cached.at = 0; return findVideos().filter((v) => v.currentSrc || v.src).map(describe); };
 
+  /* ---------- right-click: images, and frames of videos ---------- */
+
+  const isImage = /\.(jpe?g|png|gif|webp|avif|heic|heif|bmp|svg)$/i;
+  const full = (address) => { try { return new URL(address, document.baseURI).href; } catch { return ''; } };
+  /** The largest version that the page offers of an image, from its srcset. */
+  function largest(img, shown) {
+    const sets = [img, ...(img.parentNode?.localName === 'picture' ? img.parentNode.querySelectorAll('source') : [])]
+      .map((el) => [...(el.getAttribute('srcset') ?? '').matchAll(/([^\s,]\S*[^\s,])(?:\s+([\d.]+)[wx])?\s*(?:,|$)/g)].map(([, url, size]) => ({ url: full(url), size: Number(size ?? 1) })));
+    const set = sets.find((s) => s.some((x) => x.url === shown)) ?? [];
+    return set.sort((a, b) => b.size - a.size)[0]?.url ?? null;
+  }
+  function describeImage(img) {
+    const src = img.currentSrc || img.src;
+    const link = img.closest('a')?.href;
+    let linked = null;
+    try { if (isImage.test(new URL(link).pathname)) linked = link; } catch { /* no link */ }
+    return { src, best: largest(img, src), linked, alt: img.alt || img.title || '', frameUrl: location.href };
+  }
+
+  /** Everything at a point, the top one first. Sites often put a see-through layer over their videos and images. */
+  function* stack(root, x, y, seen = new Set()) {
+    for (const el of root.elementsFromPoint(x, y)) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      const shadow = el.openOrClosedShadowRoot;
+      if (shadow) yield* stack(shadow, x, y, seen);
+      yield el;
+    }
+  }
+  /** The frame that a video shows now. */
+  function capture(video) {
+    if (video.mediaKeys) throw new Error('This video is copy-protected, so its frames cannot be saved.');
+    if (video.readyState < 2 || !video.videoWidth) throw new Error('The video shows no picture yet. Press play first.');
+    const canvas = Object.assign(document.createElement('canvas'), { width: video.videoWidth, height: video.videoHeight });
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    return { canvas, time: Number.isFinite(video.duration) ? video.currentTime : null };
+  }
+
+  let under = { at: 0 }; // what was right-clicked last
+  let dropFrame;
+  function look(event) {
+    if (event.type === 'mousedown' ? event.button !== 2 : Date.now() - under.at < 1000) return;
+    clearTimeout(dropFrame);
+    const all = [...stack(document, event.clientX, event.clientY)];
+    const video = all.find((el) => el.localName === 'video') ?? null;
+    const img = all.find((el) => el.localName === 'img' && (el.currentSrc || el.src) && el.clientWidth >= 60 && el.clientHeight >= 60);
+    under = { at: Date.now(), video, image: img ? describeImage(img) : null, frame: null };
+    // The video plays on while the menu is open, so its picture is taken now.
+    if (video) try { under.frame = capture(video); } catch { /* said when it is asked for */ }
+    dropFrame = setTimeout(() => { under.frame = null; }, 60_000);
+  }
+  window.addEventListener('mousedown', look, true);
+  window.addEventListener('contextmenu', look, true);
+
+  // The rest is called by the right-click menu.
+  window.vidvaultUnder = () => ({ video: Boolean(under.video), image: Boolean(under.image) });
+  const answer = (work) => async (...args) => { try { await work(...args); return { ok: true }; } catch (err) { return { error: err.message }; } };
+  /** src: the image that Firefox names, or null for one under a layer. */
+  window.vidvaultSaveImage = answer(async (src) => {
+    const image = under.image && (!src || under.image.src === src) ? under.image : { src, frameUrl: location.href };
+    // Only the page can read what it made itself.
+    const blob = /^(blob|data):/.test(image.src) ? await (await fetch(image.src)).blob() : null;
+    await ask({ type: 'saveImage', image, blob });
+  });
+  window.vidvaultSaveFrame = answer(async (src) => {
+    const video = under.video ?? findVideos().find((v) => v.currentSrc === src);
+    if (!video) throw new Error('The video is no longer on the page.');
+    const { canvas, time } = under.frame ?? capture(video);
+    const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/jpeg', 0.95); });
+    if (!blob) throw new Error('Firefox could not read this frame.');
+    await ask({ type: 'saveFrame', blob, time });
+  });
+
   /** The file itself when the page built it in memory; null for ordinary streaming players. */
   async function wholeBlob(src) {
     if (!src.startsWith('blob:')) return null;

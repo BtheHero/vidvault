@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -26,6 +27,8 @@ export function makeSamples(dir) {
   const ff = (...args) => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
   const src = ['-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24:duration=6', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6'];
   ff(...src, '-c:v', 'libx264', '-g', '48', '-b:v', '2M', '-minrate', '2M', '-maxrate', '2M', '-bufsize', '2M', '-pix_fmt', 'yuv420p', '-c:a', 'aac', 'clip.mp4');
+  for (const [name, size] of [['photo.jpg', '1600x1066'], ['small.jpg', '400x267'], ['graphic.png', '500x900'], ['moving.gif', '320x240'], ['modern.webp', '900x600']]) ff('-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=5:duration=1`, ...(name === 'moving.gif' ? [] : ['-frames:v', '1']), name);
+  fs.writeFileSync(path.join(dir, 'drawing.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><circle cx="150" cy="100" r="80" fill="teal"/><script>window.top.hacked=1</script></svg>');
   ff('-i', 'clip.mp4', '-c', 'copy', 'clip.mkv');
   ff('-i', 'clip.mp4', '-c:v', 'libvpx', '-b:v', '1M', '-deadline', 'realtime', '-c:a', 'libopus', 'clip.webm');
   ff('-i', 'clip.mp4', '-c', 'copy', '-hls_time', '2', '-hls_list_size', '0', 'stream.m3u8');
@@ -42,6 +45,7 @@ export function makeSamples(dir) {
 
 const TYPES = {
   '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.m3u8': 'application/vnd.apple.mpegurl', '.mpd': 'application/dash+xml', '.ts': 'video/mp2t', '.m4s': 'video/iso.segment', '.webm': 'video/webm',
+  '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp',
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 };
 export function serveFile(req, res, file, headers = {}) {
@@ -183,6 +187,83 @@ export async function fakeS3() {
     return res.end(slice);
   });
   return { ...s, objects, setFull: (v) => { full = v; }, account: { type: 's3', config: { endpoint: s.url, bucket: 'films', accessKeyId: 'good-key', secretAccessKey: 'good-secret' } } };
+}
+
+/**
+ * Dropbox sign-in and the calls the driver uses. ranges: whether browsers may read parts of a file through the API; without
+ * that only temporary links work. loseAnswer: an uploaded piece arrives, but its answer does not.
+ */
+export async function fakeDropbox() {
+  const files = new Map(); // id -> { name, data }
+  const sessions = new Map();
+  const challenges = new Map();
+  let n = 0;
+  const state = { ranges: true, loseAnswer: false, expire: false, links: 0 };
+  const s = await listen(async (req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (!state.ranges && url.pathname.endsWith('/files/download') && (req.headers.range || /range/.test(req.headers['access-control-request-headers'] ?? ''))) { res.writeHead(400); return res.end(); } // without the headers browsers want
+    if (cors(req, res, { allow: 'authorization,content-type,dropbox-api-arg,range' })) return undefined;
+    const body = await readBody(req);
+    const json = (data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    const fail = (summary, error = {}) => json({ error_summary: `${summary}/..`, error }, 409);
+    const part = (data) => {
+      const [, a, b] = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '') ?? [];
+      const slice = a ? data.subarray(Number(a), Number(b) + 1) : data;
+      res.writeHead(a ? 206 : 200, { 'Content-Length': slice.length, 'Content-Type': 'application/octet-stream' });
+      return res.end(slice);
+    };
+    if (url.pathname === '/auth') { // the person agrees at once
+      const code = `code${++n}`;
+      challenges.set(code, url.searchParams);
+      res.writeHead(302, { Location: `${url.searchParams.get('redirect_uri')}?${new URLSearchParams({ state: url.searchParams.get('state'), code })}` });
+      return res.end();
+    }
+    if (url.pathname === '/oauth2/token') {
+      const p = new URLSearchParams(body.toString());
+      if (p.get('client_id') !== 'dropkey') return json({ error: 'invalid_client: Invalid client_id' }, 400);
+      if (p.get('grant_type') === 'refresh_token') return p.get('refresh_token') === 'drop-refresh' ? json({ access_token: 'drop-access', expires_in: 14400 }) : json({ error: 'invalid_grant' }, 400);
+      const asked = challenges.get(p.get('code'));
+      if (asked?.get('code_challenge') !== crypto.createHash('sha256').update(p.get('code_verifier')).digest('base64url') || asked.get('redirect_uri') !== p.get('redirect_uri') || asked.get('token_access_type') !== 'offline') return json({ error: 'invalid_grant' }, 400);
+      return json({ access_token: 'drop-access', expires_in: 14400, refresh_token: 'drop-refresh' });
+    }
+    if (url.pathname.startsWith('/link/')) return part(files.get(url.pathname.slice(6)).data);
+    if (req.headers.authorization !== 'Bearer drop-access' || state.expire) { state.expire = false; return json({ error_summary: 'expired_access_token/', error: { '.tag': 'expired_access_token' } }, 401); }
+    const route = url.pathname.replace('/2/', '');
+    const content = req.headers['dropbox-api-arg'];
+    assert.ok(!content || /^[\x20-\x7e]*$/.test(content), 'header with other than ASCII');
+    const args = content ? JSON.parse(content) : body.length ? JSON.parse(body) : null;
+    const find = (id) => files.get(id);
+    const commit = ({ path: where, mode }, data) => {
+      assert.ok(where.startsWith('/') && mode === 'overwrite');
+      if (/[\u{10000}-\u{10ffff}]/u.test(where)) return fail('path/malformed_path');
+      const name = where.slice(1);
+      const id = [...files].find(([, f]) => f.name.toLowerCase() === name.toLowerCase())?.[0] ?? `id:drop${++n}`;
+      files.set(id, { name, data });
+      return json({ id, name, size: data.length });
+    };
+    const page = (from) => ({ entries: [...files].slice(from, from + 3).map(([id, f]) => ({ '.tag': 'file', id, name: f.name, size: f.data.length })).concat(from ? [] : [{ '.tag': 'folder', id: 'id:folder', name: 'Other' }]), cursor: String(from + 3), has_more: files.size > from + 3 });
+    if (route === 'users/get_space_usage') { assert.equal(body.length, 0); return json({ used: 1000, allocation: { '.tag': 'individual', allocated: 2 * 1024 ** 3 } }); }
+    if (route === 'files/list_folder') { assert.equal(args.path, ''); return json(page(0)); }
+    if (route === 'files/list_folder/continue') return json(page(Number(args.cursor)));
+    if (route === 'files/upload') return commit(args, body);
+    if (route === 'files/upload_session/start') { const id = `up${++n}`; sessions.set(id, body); return json({ session_id: id }); }
+    if (route.startsWith('files/upload_session/')) {
+      const { session_id: id, offset } = args.cursor;
+      const have = sessions.get(id);
+      if (offset !== have.length) return fail('incorrect_offset', { '.tag': 'incorrect_offset', correct_offset: have.length });
+      const data = Buffer.concat([have, body]);
+      if (route.endsWith('finish')) return commit(args.commit, data);
+      sessions.set(id, data);
+      if (state.loseAnswer) { state.loseAnswer = false; return res.destroy(); }
+      return json(null);
+    }
+    if (!find(args.path)) return fail(route === 'files/delete_v2' ? 'path_lookup/not_found' : 'path/not_found');
+    if (route === 'files/delete_v2') { files.delete(args.path); return json({}); }
+    if (route === 'files/get_temporary_link') { state.links++; return json({ link: `${s.url}/link/${args.path}` }); }
+    if (route === 'files/download') return part(find(args.path).data);
+    return json({}, 404);
+  });
+  return { ...s, files, state, account: { type: 'dropbox', config: { clientId: 'dropkey', refreshToken: 'drop-refresh' } }, endpoints: { dropboxAuth: `${s.url}/auth`, dropboxApi: s.url, dropboxContent: s.url } };
 }
 
 /** Google sign-in plus the Drive calls the driver uses. Keeps only part of each first piece, to test resuming. */
