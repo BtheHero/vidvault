@@ -1,6 +1,6 @@
 import { IMAGE_MIME } from './image.js';
 import { driverFor, rankAccounts } from './storage/index.js';
-import { exclusive, randomId } from './util.js';
+import { exclusive, randomId, steadyId } from './util.js';
 
 /*
  * There is no central database. Each storage account describes itself:
@@ -10,18 +10,32 @@ import { exclusive, randomId } from './util.js';
  *   vidvault-index.json             titles, tags and so on, by id
  * The file list is the truth about what exists. If the index is lost or two devices overwrite each
  * other's changes, videos still show up, with the title taken from the file name.
+ * Videos and images that were put in the folder by hand are shown too. They get an id made from the service's own.
  * Images are kept and treated the same way, with kind 'image'. What this code calls a video can be either.
  */
 const INDEX = 'vidvault-index.json';
 const NAME = /^(.*?) ?\[([A-Za-z0-9]{10})\]\.([a-z0-9]{2,4})$/;
 const BOARD = /^\[([A-Za-z0-9]{10})\]\.frames\.jpg$/;
 const MIME = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', ...IMAGE_MIME };
+const MEDIA = /^(.*)\.(mp4|m4v|webm|mov|mkv|avi|wmv|mpe?g|3gp|ogv|jpe?g|png|gif|webp|avif|hei[cf]|bmp|svg)$/i;
+const SAME = { m4v: 'mp4', mpeg: 'mpg', jpeg: 'jpg', heif: 'heic' };
 const kindOf = (ext) => (Object.hasOwn(IMAGE_MIME, ext) ? 'image' : 'video');
 
 /** A name that is safe on every service and still recognisable when browsing the cloud drive. */
 export function fileName(title, id, ext) {
   const base = title.normalize('NFC').replace(/[\\/:*?"<>|\u0000-\u001f\u007f[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
   return `${Array.from(base || (kindOf(ext) === 'image' ? 'Image' : 'Video')).slice(0, 80).join('').trim()} [${id}].${ext}`;
+}
+
+/** What a file holds: { id, title, ext, found }, or null. found: it was not stored by VidVault. */
+function identify(file) {
+  const [, title, id, ext] = NAME.exec(file.name) ?? [];
+  if (id) return ext === 'jpg' && !title ? null : { id, title, ext, found: false }; // a thumbnail has no title
+  if (BOARD.test(file.name)) return null;
+  const [, name, end] = MEDIA.exec(file.name) ?? [];
+  if (!end) return null;
+  const same = end.toLowerCase();
+  return { id: steadyId(file.id), title: name, ext: SAME[same] ?? same, found: true };
 }
 
 async function readIndex(driver, files) {
@@ -35,10 +49,13 @@ async function readIndex(driver, files) {
   return entries;
 }
 
-/** Everything in one account: [{ id, title, ..., file, thumb, board }] */
-export async function readAccount(account) {
+/**
+ * Everything in one account. videos: [{ id, title, ..., file, thumb, board, found }], and others: how many more videos and
+ * images there are outside VidVault's folder. Those are only included when the person chose so (account.everything).
+ */
+export async function lookInto(account) {
   const driver = driverFor(account);
-  const files = await driver.list();
+  const files = (await driver.list()).sort((a, b) => Number(a.outside ?? false) - Number(b.outside ?? false));
   const entries = await readIndex(driver, files);
   const thumbs = new Map();
   const boards = new Map();
@@ -49,24 +66,30 @@ export async function readAccount(account) {
     const sheet = BOARD.exec(file.name);
     if (sheet) boards.set(sheet[1], file.id);
   }
+  const seen = new Set();
+  let others = 0;
   for (const file of files) {
-    const [, title, id, ext] = NAME.exec(file.name) ?? [];
-    if (!id || (ext === 'jpg' && !title)) continue; // a thumbnail has no title
+    const known = identify(file);
+    if (!known || seen.has(known.id)) continue; // the same video twice in one account
+    const { id, title, ext, found } = known;
+    if (found && file.outside && !account.everything) { others++; continue; }
+    seen.add(id);
     videos.push({
-      title: title || 'Untitled', description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, createdAt: 0, updatedAt: 0,
-      ...entries[id], id, size: file.size, ext, kind: kindOf(ext), mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null, board: boards.get(id) ?? null,
+      title: title || 'Untitled', description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, createdAt: file.at ?? 0, updatedAt: 0,
+      ...entries[id], id, size: file.size, ext, kind: kindOf(ext), mime: MIME[ext] ?? 'video/mp4', file: file.id, thumb: thumbs.get(id) ?? null, board: boards.get(id) ?? null, ...(found && { found }),
     });
   }
-  return videos;
+  return { videos, others };
 }
+export const readAccount = async (account) => (await lookInto(account)).videos;
 
 /** Combines accounts into one gallery. The same id in two accounts is one video with two copies. */
 export function mergeAccounts(perAccount) {
   const byId = new Map();
   for (const { account, videos } of perAccount) {
-    for (const { file, thumb, board, ...video } of videos) {
+    for (const { file, thumb, board, found, ...video } of videos) {
       const known = byId.get(video.id);
-      const copies = [...(known?.copies ?? []), { accountId: account.id, file, thumb, board }];
+      const copies = [...(known?.copies ?? []), { accountId: account.id, file, thumb, board, ...(found && { found }) }];
       byId.set(video.id, { ...(known && known.updatedAt >= video.updatedAt ? known : video), copies });
     }
   }
@@ -81,7 +104,7 @@ export function updateIndex(account, change) {
   return exclusive(`index:${account.id}`, async () => {
     const driver = driverFor(account);
     const files = await driver.list();
-    const old = files.filter((f) => f.name === INDEX);
+    const old = files.filter((f) => f.name === INDEX && !f.outside);
     const videos = await readIndex(driver, files);
     change(videos);
     const blob = new Blob([JSON.stringify({ version: 1, videos })], { type: 'application/json' });
@@ -107,16 +130,16 @@ async function storeIn(account, video, blob, { thumbnail, board: sheet }, { sign
   return { accountId: account.id, file, thumb, board };
 }
 
-/** Stores the sheet of pictures for a video that has none, and returns its id. */
-export function addBoard(account, video, sheet) {
-  return exclusive(`board:${account.id}:${video.id}`, async () => {
+/** Stores a picture for a video that has none, and returns its id. kind: 'board' for the sheet, 'thumb' for the thumbnail. */
+export function addPicture(account, video, picture, kind) {
+  return exclusive(`${kind}:${account.id}:${video.id}`, async () => {
     const driver = driverFor(account);
     const files = await driver.list();
-    const name = `[${video.id}].frames.jpg`;
+    const name = `[${video.id}]${kind === 'board' ? '.frames' : ''}.jpg`;
     const there = files.find((f) => f.name === name); // another tab may have been first
     if (there) return there.id;
-    if (!files.some((f) => NAME.exec(f.name)?.[2] === video.id)) return null; // the video was deleted meanwhile
-    return driver.put(name, sheet, { mime: 'image/jpeg' });
+    if (!files.some((f) => identify(f)?.id === video.id)) return null; // the video was deleted meanwhile
+    return driver.put(name, picture, { mime: 'image/jpeg' });
   });
 }
 
@@ -124,7 +147,7 @@ export function addBoard(account, video, sheet) {
 export async function addVideo({ accounts, choice, blob, thumbnail, board, details, signal, onStage = () => {} }) {
   const now = Date.now();
   const video = { description: '', tags: [], favorite: false, pageUrl: null, duration: null, width: null, height: null, ...details, kind: kindOf(details.ext), id: randomId(), size: blob.size, createdAt: now, updatedAt: now };
-  const usage = async (account) => (await driverFor(account).list()).reduce((sum, f) => sum + f.size, 0);
+  const usage = async (account) => (await driverFor(account).list()).filter((f) => !f.outside).reduce((sum, f) => sum + f.size, 0);
   let failure;
   for (const account of await rankAccounts(accounts, choice, blob.size, usage)) {
     signal?.throwIfAborted();

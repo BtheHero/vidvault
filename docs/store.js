@@ -1,4 +1,4 @@
-import { mergeAccounts, readAccount } from './lib/library.js';
+import { lookInto, mergeAccounts } from './lib/library.js';
 import { TYPE_NAMES, driverFor, testAccount } from './lib/storage/index.js';
 import * as dropbox from './lib/storage/dropbox.js';
 import * as google from './lib/storage/gdrive.js';
@@ -10,7 +10,7 @@ const ACCOUNTS = 'vidvault.accounts';
 const SNAPSHOT = 'vidvault.snapshot';
 const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
 
-export const library = { accounts: read(ACCOUNTS, []), videos: read(SNAPSHOT, []), problems: new Map(), loaded: false };
+export const library = { accounts: read(ACCOUNTS, []), videos: read(SNAPSHOT, []), problems: new Map(), others: new Map(), loaded: false }; // others: account id -> files it does not show;
 export const redirectUri = () => location.origin + location.pathname;
 
 function saveAccounts(accounts) {
@@ -18,29 +18,37 @@ function saveAccounts(accounts) {
   localStorage.setItem(ACCOUNTS, JSON.stringify(accounts));
   dispatchEvent(new Event('vidvault:accounts'));
 }
-addEventListener('storage', (e) => { if (e.key === ACCOUNTS) { library.accounts = read(ACCOUNTS, []); loadLibrary(); } });
+const reread = () => { library.accounts = read(ACCOUNTS, []); loadLibrary(); };
+addEventListener('storage', (e) => { if (e.key === ACCOUNTS) reread(); });
+addEventListener('vidvault:restored', reread); // the extension put back what the browser had cleared
 
 let loading = null;
 /** Reads every account again. An account that cannot be reached keeps showing what was last seen in it. */
 export function loadLibrary() {
   loading ??= (async () => {
-    const accounts = library.accounts;
-    const before = library.videos;
-    const perAccount = await Promise.all(accounts.map(async (account) => {
-      try {
-        const videos = await readAccount(account);
-        library.problems.delete(account.id);
-        return { account, videos };
-      } catch (err) {
-        library.problems.set(account.id, err.message);
-        return { account, videos: before.flatMap((v) => v.copies.filter((c) => c.accountId === account.id).map((c) => ({ ...v, file: c.file, thumb: c.thumb }))) };
-      }
-    }));
-    library.videos = mergeAccounts(perAccount);
+    // Storage that is connected while the rest is still being read gets its turn too.
+    let done;
+    do { done = library.accounts; await readAll(); } while (library.accounts !== done);
     library.loaded = true;
-    try { localStorage.setItem(SNAPSHOT, JSON.stringify(library.videos)); } catch { localStorage.removeItem(SNAPSHOT); }
   })().finally(() => { loading = null; dispatchEvent(new Event('vidvault:library')); });
   return loading;
+}
+async function readAll() {
+  const accounts = library.accounts;
+  const before = library.videos;
+  const perAccount = await Promise.all(accounts.map(async (account) => {
+    try {
+      const { videos, others } = await lookInto(account);
+      library.problems.delete(account.id);
+      library.others.set(account.id, others);
+      return { account, videos };
+    } catch (err) {
+      library.problems.set(account.id, err.message);
+      return { account, videos: before.flatMap((v) => v.copies.filter((c) => c.accountId === account.id).map((c) => ({ ...v, ...c }))) };
+    }
+  }));
+  library.videos = mergeAccounts(perAccount);
+  try { localStorage.setItem(SNAPSHOT, JSON.stringify(library.videos)); } catch { localStorage.removeItem(SNAPSHOT); }
 }
 
 export const copiesIn = (accountId) => library.videos.filter((v) => v.copies.some((c) => c.accountId === accountId));

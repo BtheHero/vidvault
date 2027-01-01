@@ -11,6 +11,19 @@ export function randomId(length = 10) {
   return id;
 }
 
+/** An id of the same form that is always the same for the same text. */
+export function steadyId(text) {
+  let id = '';
+  for (let round = 0; round < 2; round++) { // 53 bits each time, of which 5 letters use 30
+    let [a, b] = [0xdeadbeef ^ round, 0x41c6ce57 ^ round];
+    for (const char of text) { a = Math.imul(a ^ char.codePointAt(0), 2654435761); b = Math.imul(b ^ char.codePointAt(0), 1597334677); }
+    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+    for (let n = 2 ** 32 * (b & 0x1fffff) + (a >>> 0), i = 0; i < 5; i++, n = Math.floor(n / 62)) id += ALPHABET[n % 62];
+  }
+  return id;
+}
+
 export const base64url = (bytes) => btoa(Array.from(new Uint8Array(bytes), (b) => String.fromCharCode(b)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 export const fromBase64url = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 

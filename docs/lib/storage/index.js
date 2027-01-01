@@ -6,10 +6,11 @@ import { createS3 } from './s3.js';
 /*
  * A driver is an object with:
  *   quota() -> { total, free }                      bytes, null when unknown
- *   list() -> [{ id, name, size }]                  files in the VidVault folder
+ *   list() -> [{ id, name, size, at, outside }]     files in the VidVault folder; at: when they were added, in ms, if known.
+ *                                                   outside: true for files elsewhere in the account, when the service can see them
  *   put(name, blob, { mime, onProgress, signal, replace }) -> id    replace: id of the version to overwrite
  *   read(id, { start, end, signal }) -> Uint8Array  end is inclusive; the whole file without a range
- *   remove(id)                                      must succeed if already gone
+ *   remove(id)                                      must succeed if already gone; what VidVault did not store goes to the service's bin, if it has one
  *   url(id, { filename }) -> address                optional, when players can fetch the file themselves
  *   check()                                         optional, extra test while connecting
  * To add a service, write one of these and register it here.

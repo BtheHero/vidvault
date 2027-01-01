@@ -356,6 +356,8 @@ const handlers = {
     if (!sender.url?.startsWith(SELF)) throw new Error('Connect from the extension’s own window.');
     await browser.storage.local.set({ site, accounts });
   },
+  // For the gallery, when the browser has cleared its data.
+  async backup(_, sender) { return (await fromGallery(sender)) ? (await settings()).accounts : null; },
   async sync({ accounts }, sender) { if (await fromGallery(sender)) await browser.storage.local.set({ accounts }); },
   async saveLink({ link, choice }, sender) { if (await fromGallery(sender)) await saveLink(link, { choice, secret: sender.tab.incognito }); },
 };

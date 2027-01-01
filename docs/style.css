@@ -73,6 +73,7 @@ main.narrow { max-width: 900px; margin: 0 auto; padding-top: 1.5rem; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 1.6rem 1.1rem; }
 .card { display: grid; grid-template-rows: auto 1fr; gap: .55rem; text-decoration: none; min-width: 0; }
+.notice { margin-bottom: 1rem; padding: .7rem .9rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .shot { position: relative; aspect-ratio: 16/9; border-radius: 10px; overflow: hidden; background: #0c0f0d; }
 .shot img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform .3s; }
 .card:hover .shot img { transform: scale(1.025); }

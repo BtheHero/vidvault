@@ -185,12 +185,23 @@
   function gallery() {
     if (introduced || window !== window.top) return;
     introduced = true;
-    const sync = () => ask({ type: 'sync', accounts: JSON.parse(localStorage.getItem('vidvault.accounts') ?? '[]') }).catch(() => {});
-    window.addEventListener('vidvault:accounts', sync);
+    const KEY = 'vidvault.accounts';
+    const sync = async () => {
+      // No entry at all means that the browser cleared the site's data. Disconnecting everything leaves an empty list.
+      if (localStorage.getItem(KEY) === null) {
+        const accounts = await ask({ type: 'backup' });
+        if (!accounts?.length || localStorage.getItem(KEY) !== null) return;
+        localStorage.setItem(KEY, JSON.stringify(accounts));
+        document.documentElement.setAttribute('data-vidvault-restored', '');
+        window.dispatchEvent(new Event('vidvault:restored'));
+      }
+      await ask({ type: 'sync', accounts: JSON.parse(localStorage.getItem(KEY)) });
+    };
+    window.addEventListener('vidvault:accounts', () => sync().catch(() => {}));
     window.addEventListener('vidvault:save-link', (e) => { const { link, choice } = JSON.parse(e.detail); ask({ type: 'saveLink', link, choice }).catch(() => {}); });
     document.documentElement.setAttribute('data-vidvault-extension', '');
     window.dispatchEvent(new Event('vidvault:extension'));
-    sync();
+    sync().catch(() => {});
   }
 
   browser.storage.onChanged.addListener((changes) => { if ('site' in changes || 'showButton' in changes) toggle(); });

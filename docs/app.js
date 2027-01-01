@@ -22,6 +22,7 @@ let leave = () => {}; // set by a page that has something to stop
 
 const colorOf = (id) => `var(--s${1 + Math.max(0, library.accounts.findIndex((a) => a.id === id)) % 6})`;
 const nameOf = (id) => library.accounts.find((a) => a.id === id)?.name ?? 'Disconnected storage';
+const typeOf = (accountId) => library.accounts.find((a) => a.id === accountId)?.type;
 const siteOf = (video) => { try { return new URL(video.pageUrl).hostname.replace(/^www\./, ''); } catch { return ''; } };
 /** "3 videos and 1 image" */
 const countOf = (items) => {
@@ -103,13 +104,17 @@ function matching() {
   }).sort(SORTS[filters.sort][1]);
 }
 
+const othersOf = (a) => { const n = library.others.get(a.id); return n === 1 ? 'one more video or image' : `${n} more videos and images`; };
+const showEverything = (a, everything) => { editAccount(a.id, { everything }); refresh(); return loadLibrary(); };
+
 function galleryPage(holder) {
   const ribbon = h('div', { className: 'ribbon scroll', role: 'group', 'aria-label': 'Filter by storage' });
   const bar = h('div', { className: 'filters' });
   const grid = h('div', { className: 'grid' });
   const more = h('div', { className: 'row' });
   const trouble = h('p', { className: 'err', style: 'margin-bottom:1rem' });
-  holder.append(ribbon, bar, trouble, grid, more);
+  const notice = h('div');
+  holder.append(ribbon, bar, trouble, notice, grid, more);
   let limit = 60;
   let drawn = '';
 
@@ -127,6 +132,9 @@ function galleryPage(holder) {
       button.style.flexGrow = used;
       return button;
     }));
+    notice.replaceChildren(...library.accounts.filter((a) => library.others.get(a.id) && a.everything === undefined).map((a) => h('div', { className: 'notice row' },
+      h('span', { className: 'grow' }, `${a.name} also holds ${othersOf(a)} outside the VidVault folder.`),
+      h('button', { className: 'btn small main', onclick: () => showEverything(a, true) }, 'Show them'), h('button', { className: 'btn small', onclick: () => showEverything(a, false) }, 'No'))));
     const down = library.accounts.filter((a) => library.problems.has(a.id));
     trouble.hidden = !down.length;
     trouble.replaceChildren(`${down.map((a) => a.name).join(' and ')} could not be reached. `, h('a', { href: '#/storage' }, 'See why'));
@@ -281,7 +289,7 @@ async function videoPage(holder, id) {
         !image && h('button', { className: 'btn', 'aria-pressed': String(cutting), onclick: cut }, 'Cut'),
         h('button', { className: 'btn', onclick: act(() => download(video)) }, 'Download'),
         h('button', {
-          className: 'btn bad', onclick: () => confirmDialog(`Delete this ${image ? 'image' : 'video'}?`, `The file is also deleted from ${video.copies.map((c) => nameOf(c.accountId)).join(' and ')}. This cannot be undone.`, image ? 'Delete image' : 'Delete video',
+          className: 'btn bad', onclick: () => confirmDialog(`Delete this ${image ? 'image' : 'video'}?`, `The file is also deleted from ${video.copies.map((c) => nameOf(c.accountId)).join(' and ')}. ${video.copies.some((c) => c.found && typeOf(c.accountId) === 'mega') ? 'In MEGA it goes to the rubbish bin.' : 'This cannot be undone.'}`, image ? 'Delete image' : 'Delete video',
             async () => {
               leave();
               for (const copy of video.copies) await removeCopy(library.accounts, video, copy);
@@ -625,7 +633,9 @@ function storagePage(holder) {
           h('button', { className: 'btn small', onclick: rename }, 'Edit'), h('button', { className: 'btn small bad', onclick: remove }, 'Disconnect')),
         space?.total && h('progress', { max: 1, value: 1 - space.free / space.total, color: colorOf(a.id) }),
         h('span', { className: problem ? 'err' : 'hint num' }, problem ?? [`${countOf(videos)}, ${bytes(videos.reduce((sum, v) => sum + v.size, 0))}`,
-          space?.total && `${bytes(space.free)} free of ${bytes(space.total)}`, a.limitBytes && `limit ${bytes(a.limitBytes)}`].filter(Boolean).join(' · ')));
+          space?.total && `${bytes(space.free)} free of ${bytes(space.total)}`, a.limitBytes && `limit ${bytes(a.limitBytes)}`].filter(Boolean).join(' · ')),
+        !problem && library.others.get(a.id) > 0 && h('div', { className: 'row' }, h('span', { className: 'hint grow' }, `${othersOf(a)} outside the VidVault folder`.replace(/^o/, 'O')), h('button', { className: 'btn small', onclick: () => showEverything(a, true) }, 'Show them')),
+        a.everything && h('div', { className: 'row' }, h('span', { className: 'hint grow' }, 'Shows videos and images from the whole account.'), h('button', { className: 'btn small', onclick: () => showEverything(a, false) }, 'Only the VidVault folder')));
     }));
   };
   refresh();
@@ -656,11 +666,14 @@ renderShell();
 addEventListener('hashchange', route);
 addEventListener('vidvault:library', () => refresh());
 addEventListener('vidvault:extension', () => refresh()); // the extension introduced itself
+const restored = () => document.documentElement.removeAttribute('data-vidvault-restored') ?? toast('Your browser had cleared this site’s data. The extension connected your storage again.');
+addEventListener('vidvault:restored', restored);
 addEventListener('vidvault:changed', () => loadLibrary()); // the extension saved something
 // Coming back to the tab shows what other devices added meanwhile.
 let checked = Date.now();
 addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - checked > 60_000) { checked = Date.now(); loadLibrary(); } });
 await route();
 if (message) toast(message);
+if (document.documentElement.hasAttribute('data-vidvault-restored')) restored(); // that was before this page listened
 if (library.accounts.length) loadLibrary(); else library.loaded = true;
 sweepTemp();

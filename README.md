@@ -104,7 +104,9 @@ On the site, open **Storage** and choose **Use on another device**. It makes a c
 
 - **Your keys** are kept in the browser's storage for the site, and in the extension. Anyone who can use your browser profile can open the gallery. All GitHub Pages sites under one account share that storage, so do not publish untrusted code in your other repositories.
 - **To cut off a lost device**, change your MEGA password, remove the app at https://myaccount.google.com/connections or https://www.dropbox.com/account/connected_apps, or delete the bucket's key. Then reconnect.
-- **In your cloud drive** there is a `VidVault` folder with the videos and images under readable names, thumbnails, and `vidvault-index.json`, which holds titles, tags and favourites. If the index is lost, the videos still appear, named after their files. Keep the code in square brackets if you rename a file.
+- **In your cloud drive** there is a `VidVault` folder with the videos and images under readable names, thumbnails, and `vidvault-index.json`, which holds titles, tags and favourites. If the index is lost, the videos still appear, named after their files. Keep the code in square brackets if you rename a file. In MEGA you may move these files or rename their folder.
+- **Files you put in that folder yourself** are shown as well. For MEGA, the gallery also tells you when there are videos and images elsewhere in the account, and can show those too. Deleting one of your own files in the gallery moves it to MEGA's rubbish bin. Google Drive only shows VidVault the files that VidVault made, and Dropbox only its own folder.
+- **If Firefox clears the site's data**, for example because it is set to delete cookies and site data when it closes, the connections on the site go with it. Your files stay. With the extension connected, they come back when you open the site. Otherwise connect your storage again.
 - **Editing on two devices in the same few seconds** can lose one of the edits. Videos are never lost this way.
 - **MEGA limits** how much free accounts may download per day, and that includes watching.
 

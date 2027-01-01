@@ -13,7 +13,7 @@ const MUCH = 2 * 1024 * 1024;
  * Normally these are the complete frames (key frames), because any other frame needs everything since the last
  * complete one. Where those are far apart, and that is not much to read, the exact frame is used.
  */
-export function frameReader(from) {
+export function frameReader(from, { width: most = WIDTH, height: high = HEIGHT } = {}) {
   const pictures = new Map(); // time in the file -> promise of a canvas
   let opening = null;
   let input = null;
@@ -28,7 +28,7 @@ export function frameReader(from) {
       const track = await input.getPrimaryVideoTrack();
       if (!track || !(await track.canDecode())) return null;
       const [width, height] = [await track.getDisplayWidth(), await track.getDisplayHeight()];
-      const scale = Math.min(WIDTH / width, HEIGHT / height);
+      const scale = Math.min(most / width, high / height);
       return { packets: new EncodedPacketSink(track), canvases: new CanvasSink(track, { width: Math.round(width * scale), height: Math.round(height * scale), fit: 'fill' }) };
     })();
     opening.catch(() => { opening = null; });

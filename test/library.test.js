@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { keptParts, openForCutting, parseStamp, readAhead, stamp, tidy, writeParts } from '../docs/lib/cut.js';
 import endpoints from '../docs/lib/endpoints.js';
 import { imageType } from '../docs/lib/image.js';
-import { addBoard, addVideo, copyVideo, fileName, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
+import { addPicture, addVideo, copyVideo, fileName, lookInto, mergeAccounts, readAccount, removeCopy, saveDetails, updateIndex } from '../docs/lib/library.js';
 import { prepare } from '../docs/lib/media.js';
 import { pieceReader } from '../docs/lib/player.js';
 import { createMeter, describeTransfer } from '../docs/lib/progress.js';
@@ -16,7 +16,7 @@ import { driverFor, testAccount } from '../docs/lib/storage/index.js';
 import { megaLogin } from '../docs/lib/storage/mega.js';
 import { cutFile, downloadFile, downloadStream, finished } from '../extension/download.js';
 import { keepPieces, memoryStore, stableUrl } from '../extension/keep.js';
-import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
+import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, inMega, listen, makeSamples, repo, serveFile, tmp } from './helpers.js';
 
 let clouds, accounts, samples, site;
 const blob = new Blob([crypto.randomBytes(20 * 1024 * 1024)], { type: 'video/mp4' }); // more than one part everywhere
@@ -89,10 +89,10 @@ test('the sheet of small pictures goes wherever the video goes', async () => {
     const video = await addVideo({ accounts, choice: account.id, blob, thumbnail, board, details });
     const [read] = await readAccount(account);
     assert.equal(Buffer.from(await driver.read(read.board)).toString(), 'sheet');
-    assert.equal(await addBoard(account, video, board), read.board, 'a second one was stored');
+    assert.equal(await addPicture(account, video, board, 'board'), read.board, 'a second one was stored');
     await removeCopy(accounts, video, { ...video.copies[0], board: read.board });
     assert.deepEqual((await driver.list()).filter((f) => f.name.includes(video.id)), []);
-    assert.equal(await addBoard(account, video, board), null, 'stored for a deleted video');
+    assert.equal(await addPicture(account, video, board, 'board'), null, 'stored for a deleted video');
   }
 });
 
@@ -255,6 +255,62 @@ test('MEGA: saves that start together share one folder, and no video goes missin
     await save('z', 'four');
     assert.deepEqual(await titles('x'), ['four', 'one', 'three', 'two']);
   } finally { endpoints.mega = before; mega.close(); }
+});
+test('MEGA: files that were moved, added by hand or kept elsewhere are found', async () => {
+  const mega = await fakeMega();
+  const before = endpoints.mega;
+  endpoints.mega = `${mega.url}/`;
+  try {
+    const config = await megaLogin({ email: 'mock@test', password: 'mock' });
+    const account = { id: 'found', name: 'MEGA', type: 'mega', config };
+    const small = new Blob([crypto.randomBytes(5000)]);
+    for (const title of ['one', 'two']) await addVideo({ accounts: [account], choice: 'found', blob: small, thumbnail, details: { ...details, title } });
+    const titles = async (a = account) => (await readAccount(a)).map((v) => v.title).sort();
+    await inMega(mega, async (storage) => {
+      const home = Object.values(storage.files).find((f) => f.name === 'VidVault');
+      await storage.put(home, 'Wedding.MP4', Buffer.from('by hand'));
+      await storage.put(home, 'notes.txt', Buffer.from('not shown'));
+      const trip = await storage.mkdir('Trip');
+      await storage.put(trip, 'Beach.jpeg', Buffer.from('a picture'));
+      await storage.put(trip, 'Sunset.mov', Buffer.from('a video'));
+    });
+    assert.deepEqual(await titles(), ['Wedding', 'one', 'two']);
+    assert.equal((await lookInto(account)).others, 2);
+    const all = { ...account, everything: true };
+    const videos = await readAccount(all);
+    assert.deepEqual(videos.map((v) => [v.title, v.ext, v.kind]).sort(), [['Beach', 'jpg', 'image'], ['Sunset', 'mov', 'video'], ['Wedding', 'mp4', 'video'], ['one', 'mp4', 'video'], ['two', 'mp4', 'video']]);
+    for (const v of videos) assert.match(v.id, /^[A-Za-z0-9]{10}$/);
+    assert.deepEqual((await readAccount(all)).map((v) => v.id), videos.map((v) => v.id), 'ids change');
+
+    // Details, pictures and copies work for those too.
+    const [sunset] = mergeAccounts([{ account: all, videos }]).filter((v) => v.title === 'Sunset');
+    await saveDetails([all], { ...sunset, title: 'Last evening', updatedAt: Date.now() });
+    const thumb = await addPicture(all, sunset, thumbnail, 'thumb');
+    const again = (await readAccount(all)).find((v) => v.id === sunset.id);
+    assert.deepEqual([again.title, again.thumb], ['Last evening', thumb]);
+    assert.equal((await lookInto(account)).others, 2);
+
+    // The whole folder gets another name, as MEGA does when two are merged. The details come along.
+    await inMega(mega, async (storage) => { await Object.values(storage.files).find((f) => f.name === 'VidVault').rename('VidVault (1)'); });
+    assert.deepEqual((await readAccount(account)).map((v) => [v.title, v.tags]).sort(), [['one', ['a']], ['two', ['a']]]);
+    await addVideo({ accounts: [account], choice: 'found', blob: small, thumbnail, details: { ...details, title: 'three' } });
+    assert.deepEqual(await titles(), ['one', 'three', 'two']);
+
+    // VidVault's own files are deleted. The person's other files go to the bin, and what is there is not shown.
+    const left = mergeAccounts([{ account: all, videos: await readAccount(all) }]);
+    for (const title of ['Last evening', 'one']) { const v = left.find((x) => x.title === title); await removeCopy([all], v, v.copies[0]); }
+    await inMega(mega, async (storage) => assert.deepEqual(storage.trash.children.map((f) => f.name), ['Sunset.mov']));
+    assert.deepEqual(await titles(all), ['Beach', 'Wedding', 'three', 'two']);
+  } finally { endpoints.mega = before; mega.close(); }
+});
+test('files put in a storage folder by hand are shown in the others too', async () => {
+  for (const account of accounts.filter((a) => a.type !== 'mega')) {
+    const driver = driverFor(account);
+    const id = await driver.put('By hand.webm', new Blob(['video']));
+    const found = (await readAccount(account)).filter((v) => v.title === 'By hand');
+    assert.deepEqual(found.map((v) => [v.ext, v.found, v.file]), [['webm', true, id]], account.name);
+    await driver.remove(id);
+  }
 });
 test('a dropped download continues where it stopped', async () => {
   const file = await downloadFile(get, `${site.url}/flaky.mp4`, tools());

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Builder, By, Key, until } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
-import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
+import { fakeDropbox, fakeGoogle, fakeMega, fakeS3, inMega, listen, makeSamples, repo, serveFile, serveSite, tmp } from './helpers.js';
 
 const UUID = '7b0c5f0e-6a53-4e0d-9d1b-0c6f3f6d1a11';
 const EXT = `moz-extension://${UUID}`;
@@ -482,6 +482,27 @@ try {
       assert.ok(seen.at(-1).scrolls, 'the list was not long enough to need a scrollbar');
     });
 
+    await saveStep('the extension connects the storage again when the browser has cleared the site', async () => {
+      await driver.get(home);
+      const stored = () => driver.executeScript('return localStorage.getItem("vidvault.accounts")');
+      const before = await stored();
+      const cards = (await driver.wait(until.elementsLocated(By.css('.card')), 8000)).length;
+      await driver.executeScript('localStorage.clear()');
+      await driver.navigate().refresh();
+      await driver.wait(async () => (await stored()) === before, 8000, 'the storage is not connected again');
+      await text('The extension connected your storage again.');
+      await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === cards, 8000);
+      // Disconnecting on purpose stays that way.
+      await driver.executeScript('localStorage.setItem("vidvault.accounts", "[]"); dispatchEvent(new Event("vidvault:accounts"))');
+      await sleep(400);
+      await driver.navigate().refresh();
+      await sleep(800);
+      assert.equal(await stored(), '[]');
+      await driver.executeScript('localStorage.setItem("vidvault.accounts", arguments[0]); dispatchEvent(new Event("vidvault:accounts"))', before);
+      await sleep(400);
+      await driver.navigate().refresh();
+    });
+
     await saveStep('changing storage on the site reaches the extension, and other sites cannot do that', async () => {
       await driver.get(`${home}#/storage`);
       await (await button('Edit')).click();
@@ -850,6 +871,46 @@ try {
       await (await button('Delete video')).click();
       await text('Nothing matches');
       assert.ok(![...google.files.values()].some((f) => f.name?.includes('Street concert')), 'still on Drive');
+    });
+
+    await step('shows what was put in MEGA by hand, and the rest of the account when asked', async () => {
+      const data = (name) => fs.readFileSync(path.join(samples, name));
+      await inMega(mega, async (storage) => {
+        await storage.put(Object.values(storage.files).find((f) => f.name === 'VidVault'), 'Wedding.mp4', data('clip.mp4'));
+        const trip = await storage.mkdir('Trip');
+        await storage.put(trip, 'Beach.jpeg', data('photo.jpg'));
+        await storage.put(trip, 'Sunset.webm', data('clip.webm'));
+      });
+      await driver.get(home);
+      await driver.navigate().refresh();
+      const shownAs = (title) => driver.wait(until.elementLocated(By.xpath(`//a[contains(@class,'card')][.//h3[text()='${title}']]`)), 10_000, `${title} is not shown`);
+      const openCard = (title) => driver.wait(async () => { try { await (await shownAs(title)).click(); return true; } catch (err) { if (err.name === 'StaleElementReferenceError') return false; throw err; } }, 10_000);
+      await shownAs('Wedding');
+      await text('MEGA also holds 2 more videos and images outside the VidVault folder.');
+      const before = (await driver.findElements(By.css('.card'))).length;
+      await shot('found');
+      await (await button('Show them')).click();
+      await shownAs('Beach');
+      await driver.wait(async () => (await driver.findElements(By.css('.card img[src^=blob]'))).length === before + 2, 15_000, 'a thumbnail is missing');
+      await shot('found-all');
+      await driver.wait(() => [...mega.state.users.values()][0].files.length && inMega(mega, async (s) => { mega.names = Object.values(s.files).map((f) => f.name); }).then(() => mega.names.filter((n) => /^\[\w{10}\]\.jpg$/.test(n)).length >= 3), 8000, 'the new thumbnails are not kept');
+      await openCard('Sunset');
+      await driver.wait(() => driver.executeScript('const v = document.querySelector(".watch video"); return v?.readyState > 1 && v.currentTime > 0'), 10_000, 'it does not play');
+      await (await button('Delete')).click();
+      await text('In MEGA it goes to the rubbish bin.');
+      await (await button('Delete video')).click();
+      await driver.wait(async () => (await driver.executeScript('return location.hash')) === '#/', 8000);
+      await inMega(mega, async (storage) => assert.deepEqual(storage.trash.children.map((f) => f.name), ['Sunset.webm']));
+      await driver.get(`${home}#/storage`);
+      await sleep(1200); // the page draws again once it knows the free space
+      await shot('storage-all');
+      await (await button('Only the VidVault folder')).click();
+      await text('One more video or image outside the VidVault folder');
+      await driver.get(home);
+      await openCard('Wedding');
+      await (await button('Delete')).click();
+      await (await button('Delete video')).click();
+      await driver.wait(async () => (await driver.findElements(By.css('.card'))).length === before - 1, 8000);
     });
 
     await step('moves to another device with a transfer code', async () => {

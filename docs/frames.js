@@ -1,5 +1,5 @@
 import { COLUMNS, COUNT, frameReader, makeBoard } from './lib/frames.js';
-import { addBoard } from './lib/library.js';
+import { addPicture } from './lib/library.js';
 import { driverFor } from './lib/storage/index.js';
 import { boardUrl } from './lib/thumbs.js';
 
@@ -67,7 +67,7 @@ export function createFrames({ accounts, account, copy, video }) {
       preparing ??= (async () => {
         if (await stored) return;
         const blob = await makeBoard(reader, duration, { signal, tiles, ready });
-        if (blob) copy.board = await addBoard(account, video, blob);
+        if (blob) copy.board = await addPicture(account, video, blob, 'board');
       })().catch(() => {}); // only a convenience: the closer pictures still work
     },
     /** Calls show(canvas or null, rough) at once with what is here, and again when something closer arrives. */

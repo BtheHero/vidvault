@@ -3,6 +3,7 @@ import endpoints from '../endpoints.js';
 import { exclusive, sleep } from '../util.js';
 
 const FOLDER = 'VidVault';
+const OURS = /\[[A-Za-z0-9]{10}\]\.|^vidvault-index\.json$/; // names of files that VidVault stored
 const options = () => ({ keepalive: false, gateway: endpoints.mega });
 
 /** Signs in once and returns a reusable session, so neither password nor 2FA code is stored. */
@@ -106,7 +107,18 @@ export function createMega(config) {
     },
     async list() {
       const storage = await connect(true);
-      return inside(storage, foldersOf(storage).map((f) => f.nodeId)).filter((f) => !f.directory).map((f) => ({ id: f.nodeId, name: f.name ?? '', size: f.size }));
+      const ours = foldersOf(storage).map((f) => f.nodeId);
+      // 'in' the VidVault folder, 'out' for elsewhere in the cloud drive, null for the bin, and for old versions of a file.
+      const places = new Map([[storage.root.nodeId, 'out'], ...ours.map((id) => [id, 'in'])]);
+      const placeOf = (id) => {
+        if (!places.has(id)) {
+          places.set(id, null); // until it is known, so that a circle ends
+          places.set(id, storage.files[id]?.directory ? placeOf(storage.parents.get(id)) : null);
+        }
+        return places.get(id);
+      };
+      return Object.values(storage.files).filter((f) => !f.directory).map((f) => ({ f, place: placeOf(storage.parents.get(f.nodeId)) })).filter(({ place }) => place)
+        .map(({ f, place }) => ({ id: f.nodeId, name: f.name ?? '', size: f.size, at: f.timestamp * 1000, outside: place === 'out' }));
     },
     async put(name, blob, { onProgress = () => {}, signal, replace } = {}) {
       const target = await folder();
@@ -173,7 +185,7 @@ export function createMega(config) {
       return out;
     },
     async remove(id) {
-      try { await (await find(id)).delete(true); } catch (err) { if (err.status !== 404) throw err; }
+      try { const file = await find(id); await file.delete(OURS.test(file.name)); } catch (err) { if (err.status !== 404) throw err; }
     },
   };
 }

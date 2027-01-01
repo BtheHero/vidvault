@@ -5,6 +5,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { Storage } from '../docs/vendor/megajs.js';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -84,6 +86,12 @@ function cors(req, res, { allow, expose }) {
   return true;
 }
 
+/** What a person does in MEGA itself: work(storage) gets their cloud drive, with put(folder, name, data). */
+export async function inMega({ url, net }, work) {
+  net.latest = true;
+  const storage = await new Storage({ email: 'mock@test', password: 'mock', gateway: `${url}/`, keepalive: false }).ready.finally(() => { net.latest = false; });
+  await work(Object.assign(storage, { put: (folder, name, data) => folder.upload({ name, size: data.length }, data).complete }));
+}
 export async function fakeMega() {
   const server = require('mega-mock')({ dataFolder: tmp('mega') });
   for (const [user, data] of Object.entries(require('mega-mock/cli/preloaded-users.json'))) server.state.loginData.set(user, data);
@@ -100,7 +108,7 @@ export async function fakeMega() {
     if (String(args[0]).includes('temp_')) { writing.add(stream); stream.on('close', () => writing.delete(stream)); }
     return stream;
   };
-  const net = { delay: 0, addresses: 0, refuse: 0 }; // refuse: how many downloads to turn down, as for an old address
+  const net = { delay: 0, addresses: 0, refuse: 0, latest: false }; // refuse: how many downloads to turn down, as for an old address; latest: give the list as it is
   server.on('request', async (req, res) => {
     if (net.delay) await new Promise((resolve) => { setTimeout(resolve, net.delay); });
     if (req.url.startsWith('/download')) {
@@ -124,14 +132,20 @@ export async function fakeMega() {
       let list;
       try { list = JSON.parse(data); } catch { /* not the answer to a request */ }
       if (typeof list?.[0]?.g === 'string') net.addresses++;
-      if (!list?.[0]?.f || !list[0].ok) return end(data, ...rest);
+      if (!list?.[0]?.f || !list[0].ok || net.latest) return end(data, ...rest);
       latest = list[0].f.filter((f) => f.t < 2);
       list[0].f = list[0].f.filter((f) => f.t >= 2);
       const text = JSON.stringify([{ ...list[0], sn: 'old' }]);
       res.setHeader('Content-Length', Buffer.byteLength(text));
       return end(text);
     };
-    return handle(req, res);
+    if (!req.url.startsWith('/cs') || req.method !== 'POST') return handle(req, res);
+    const body = await readBody(req);
+    const [command] = JSON.parse(body);
+    if (command.a !== 'm') return handle(Object.assign(Readable.from([body]), { headers: req.headers, method: req.method, url: req.url }), res);
+    for (const { files } of server.state.users.values()) for (const f of files) if (f.h === command.n) f.p = command.t; // mega-mock cannot move files
+    res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
+    return end('[0]');
   });
   return { ...(await listen(server)), state: server.state, net };
 }
